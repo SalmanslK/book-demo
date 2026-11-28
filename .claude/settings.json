@@ -1,0 +1,34 @@
+{
+  "attribution": {
+    "commit": "",
+    "pr": ""
+  },
+  "extraKnownMarketplaces": {
+    "book-plugins": {
+      "source": {
+        "source": "github",
+        "repo": "SalmanslK/book-plugin",
+        "ref": "v0.8.0"
+      },
+      "autoUpdate": false
+    }
+  },
+  "enabledPlugins": {
+    "superpowers@superpowers-marketplace": false,
+    "book@book-plugins": true
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|Monitor|Read|Grep|Glob|NotebookRead|mcp__.*[Dd]rive.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "for py in python3 python; do if \"$py\" -c pass >/dev/null 2>&1; then exec \"$py\" \"${CLAUDE_PROJECT_DIR:-.}/devtools/factory/hooks/guard.py\"; fi; done; echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"guard: no working Python on PATH, so the guard could not judge this call and refuses it. Install Python 3.11+ and put it on PATH.\"}}'",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+name = "Library"
+title = "Lending Library Demo"
+slug = "library"
+env_prefix = "LIBRARY_"
+stack = "pytest"
+packs = []
+mode = "greenfield"
+base_branch = "dev"
+protected_branches = ["dev", "main"]
+git_host = "github"
+ci_live = false
+jira_site = ""
+jira_key = ""
+fsd_label = "FSD"
+fsd_link = ""
+fe_drive_folder_id = ""
+owners = []
