@@ -742,8 +742,11 @@ def n15_factory_config(ctx: Context) -> list[Line]:
             problems.append(f"[deploy.notes] {', '.join(unknown)}: no /book:deploy step has that name "
                             f"({', '.join(deploy_tool.NOTE_STEPS)}), so the note is never read")
     trace = (ctx.config.get("requirements") or {}).get("traceability")
-    if trace and not (ctx.root / trace).is_file():
-        fill.append(f"{trace} (written by /book:fact-check)")
+    # Book D108: the register (one file per module) is the record from 1.6; an older Book's matrix still counts.
+    register = ctx.root / "docs" / "requirements"
+    recorded = register.is_dir() and any(register.glob("*.md"))
+    if trace and not recorded and not (ctx.root / trace).is_file():
+        fill.append(f"docs/requirements/<module>.md, or {trace} in a Book before 1.6 (written by /book:fact-check)")
     book_table = ctx.config.get("book") or {}
     unmerged = book_table.get(PENDING_MERGE) or []
     if unmerged:
@@ -1057,17 +1060,22 @@ def run_existing(ctx: Context) -> list[Line]:
     lines = []
     base = ctx.config.get("base_ref", "origin/dev")
     fetched = ctx.git("rev-parse", "--verify", "-q", base)[0] == 0
+    remote = base.split("/", 1)[0] if "/" in base else ""
+    # Book D110: a new repository before its first push has no remote, so no base to compare against yet.
+    no_remote = bool(remote) and not fetched and remote not in ctx.git("remote")[1].split()
     jobs = []
     for label, command, not_applicable in existing_checks(ctx):
         if not_applicable:
             lines.append(Line(NA, label, not_applicable, "E"))
+        elif "--base" in command and no_remote:
+            lines.append(Line(NA, label, f"no {remote} remote yet, so {base} cannot exist; runs after the first push", "E"))
         elif "--base" in command and not fetched:
             lines.append(Line(COULD_NOT, label, f"{base} is not fetched - run `git fetch origin`", "E"))
         else:
             jobs.append((label, command, CHECK_SECONDS))
     if ctx.self_tests:
         folders = (ctx.config.get("commands") or {}).get("self_tests") or [
-            "devtools/factory", "devtools/factory/hooks", "devtools/checks"]
+            "devtools/factory", "devtools/factory/hooks", "devtools/checks", "devtools/skills"]
         for folder in folders:
             jobs.append((f"run-self-tests.py {folder}", ["devtools/checks/run-self-tests.py", folder], SELF_TEST_SECONDS))
     else:

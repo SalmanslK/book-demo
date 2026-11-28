@@ -9,7 +9,7 @@
 
 # The Book template version this repository's template-owned files came from. `book upgrade`
 # compares against it and bumps it; never edit it by hand.
-book_version = "1.6.6"
+book_version = "1.7.0"
 base_ref = "origin/dev"
 protected_branches = ["dev", "main"]
 # Each person's private settings file — outside every repository, never read by a session.
@@ -44,10 +44,6 @@ never_by_hand = ["src/Library.Persistence/Migrations/*ModelSnapshot.cs"]
 # section_titles = { Fulfilment = "Picking, Packing & Dispatch" }
 # # Map-prefixed calls of the project's that register no route.
 # non_route_calls = ["MapDomainEvents"]
-
-[requirements]
-# The requirements register (docs/requirements/) replaces the old matrix: none to name.
-traceability = ""
 
 [requirements.sources]
 fsd_link_label = "FSD"
