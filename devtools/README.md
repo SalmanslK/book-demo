@@ -140,7 +140,7 @@ request's review stay the real backstop: the guard is a first line, not the last
 | Part | What `book init` does with it |
 |---|---|
 | `manifest.toml` `[copy] book` | Copies these files from the template's source repository, the source names replaced |
-| `manifest.toml` `[skeletons]` | Writes each owner document from its skeleton, `Library`-style values filled, `<!-- FILL -->` slots left for a person |
+| `manifest.toml` `[skeletons]` | Writes each owner document from its skeleton, `{{key}}`-style values filled, `<!-- FILL -->` slots left for a person |
 | `packs/<pack>/` | Copies the pack's files at their target paths when `[book] stack` or `packs` names it |
 
 Packs: `dotnet` (the .NET rules, checks, nested `CLAUDE.md` files and review dimensions), `pytest` (the
