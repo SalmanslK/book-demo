@@ -25,7 +25,7 @@ What it does, in order:
 
 Requires rclone with a Google Drive remote (see SKILL.md, "One-time setup"),
 and a clean working tree under docs/fe-integration-guides/ — or -Worktree,
-which publishes origin/dev from a detached worktree of its own and never
+which publishes the base branch (`base_ref`, e.g. origin/dev) from a detached worktree of its own and never
 touches the checkout it is run from.
 
 .PARAMETER Remote
@@ -50,14 +50,14 @@ changing the banner or the link rewriting, or when a Doc was edited by hand.
 List, stage and diff, but rename nothing, create nothing and upload nothing.
 
 .PARAMETER Worktree
-Publish origin/dev, not the current checkout: fetch origin, add a detached
-worktree at origin/dev under <WorktreeRoot>\<repository name>\, publish from
+Publish the base branch (`book config base_ref`), not the current checkout: fetch origin, add a detached
+worktree at it under <WorktreeRoot>\<repository name>\, publish from
 it, and remove it at the end, whether the publish succeeded or not. The
 checkout this is run from is never switched, staged or changed.
 
 .PARAMETER WorktreeRoot
 The folder the person's own instructions put worktrees in. Required with
--Worktree; the worktree goes in <WorktreeRoot>\<repository name>\fe-guides-dev-<time>.
+-Worktree; the worktree goes in <WorktreeRoot>\<repository name>\fe-guides-<base branch>-<time>.
 
 .PARAMETER Verify
 After the publish, read Drive back: every guide must have one Doc whose banner
@@ -100,6 +100,25 @@ $ErrorActionPreference = 'Stop'
 $previousOutputEncoding = [Console]::OutputEncoding
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $utf8NoBom = New-Object Text.UTF8Encoding($false)
+
+function ConvertTo-RcloneName {
+    # A Drive title may hold '/', which rclone reads as a folder: rclone names such a file with the full-width
+    # solidus instead (U+FF0F), in what it lists and in the paths it is given. Every title this script
+    # compares or hands to rclone is in that form, so a guide titled 'Roles / Permissions' matches its Doc.
+    param([string]$Title)
+    return $Title.Replace([string][char]0x2F, [string][char]0xFF0F)
+}
+
+function ConvertTo-StageFileName {
+    # The staged copy's local name: Windows refuses \ : * ? " < > | in a file name, so each becomes its
+    # full-width twin, which rclone's local backend turns back into the plain character on upload.
+    param([string]$Name)
+    $map = @{ [char]0x5C = [char]0xFF3C; [char]0x3A = [char]0xFF1A; [char]0x2A = [char]0xFF0A; [char]0x3F = [char]0xFF1F;
+              [char]0x22 = [char]0xFF02; [char]0x3C = [char]0xFF1C; [char]0x3E = [char]0xFF1E; [char]0x7C = [char]0xFF5C }
+    $out = New-Object Text.StringBuilder
+    foreach ($c in $Name.ToCharArray()) { if ($map.ContainsKey($c)) { [void]$out.Append($map[$c]) } else { [void]$out.Append($c) } }
+    return $out.ToString()
+}
 
 function Find-Rclone {
     $onPath = Get-Command rclone -ErrorAction SilentlyContinue
@@ -184,7 +203,7 @@ function Write-StagedGuide {
     $rest = if ($h1Index + 1 -lt $resolved.Length) { @($resolved[($h1Index + 1)..($resolved.Length - 1)]) } else { @() }
     $text = ((@($resolved[0..$h1Index]) + $banner + $rest) -join "`n") + "`n"
 
-    $dest = Join-Path $StageDir ($Guide.Title + '.md')
+    $dest = Join-Path $StageDir ((ConvertTo-StageFileName -Name $Guide.Title) + '.md')
     [IO.File]::WriteAllText($dest, $text, $utf8NoBom)
     return [pscustomobject]@{ Unresolved = $unresolved; Fingerprint = $fingerprint; Path = $dest }
 }
@@ -302,13 +321,18 @@ try {
     # Resolved now: a -Worktree run works from another folder.
     if ($RenameMap) { $RenameMap = (Resolve-Path -LiteralPath $RenameMap -ErrorAction Stop).Path }
     $personRoot = (& git rev-parse --show-toplevel).Trim()
+    # The base branch is the project's `base_ref` (`book config base_ref`), never an assumed 'dev'.
+    $baseRef = (& python (Join-Path $personRoot 'devtools/book.py') config base_ref 2>$null | Select-Object -Last 1)
+    if ($LASTEXITCODE -ne 0 -or -not $baseRef) { throw "Could not read base_ref: run 'python devtools/book.py config base_ref' from the repository root and fix what it says." }
+    $baseRef = $baseRef.Trim()
+    $baseBranch = $baseRef -replace '^origin/', ''
     if ($Worktree) {
         if (-not $WorktreeRoot) { throw '-Worktree needs -WorktreeRoot: the folder the person''s own instructions put worktrees in (it goes in <root>\<repository name>\). With none named, ask.' }
         if (-not (Test-Path -LiteralPath $WorktreeRoot -PathType Container)) { throw "-WorktreeRoot '$WorktreeRoot' is not a folder." }
         # The repository's name is its main checkout's folder, also when this is run from a worktree.
         $commonDir = (Invoke-Git -Arguments @('-C', $personRoot, 'rev-parse', '--path-format=absolute', '--git-common-dir') | Select-Object -Last 1).Trim()
         $repoName = Split-Path -Leaf (Split-Path -Parent $commonDir)
-        $worktreePath = Join-Path (Join-Path (Resolve-Path -LiteralPath $WorktreeRoot).Path $repoName) ('fe-guides-dev-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+        $worktreePath = Join-Path (Join-Path (Resolve-Path -LiteralPath $WorktreeRoot).Path $repoName) ('fe-guides-' + $baseBranch + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
         if (Test-Path -LiteralPath $worktreePath) { throw "$worktreePath already exists; nothing was created." }
     }
     if ($WhatIfPreference) {
@@ -317,8 +341,8 @@ try {
         if ($Worktree) {
             Write-Host "  git -C $personRoot fetch origin"
             Write-Host "  git -C $personRoot worktree prune"
-            Write-Host "  git -C $personRoot worktree add --detach $worktreePath origin/dev"
-            Write-Host "  publish from $worktreePath (origin/dev; its links point at 'dev')"
+            Write-Host "  git -C $personRoot worktree add --detach $worktreePath $baseRef"
+            Write-Host "  publish from $worktreePath ($baseRef; its links point at '$baseBranch')"
         } else {
             Write-Host "  publish from $personRoot as it is checked out"
         }
@@ -332,9 +356,9 @@ try {
     if ($Worktree) {
         Invoke-Git -Arguments @('-C', $personRoot, 'fetch', 'origin') | Out-Null
         Invoke-Git -Arguments @('-C', $personRoot, 'worktree', 'prune') | Out-Null
-        Invoke-Git -Arguments @('-C', $personRoot, 'worktree', 'add', '--detach', $worktreePath, 'origin/dev') | Out-Null
+        Invoke-Git -Arguments @('-C', $personRoot, 'worktree', 'add', '--detach', $worktreePath, $baseRef) | Out-Null
         $script:worktreeMade = $true
-        Write-Host "Publishing origin/dev from the worktree $worktreePath (removed at the end)" -ForegroundColor Cyan
+        Write-Host "Publishing $baseRef from the worktree $worktreePath (removed at the end)" -ForegroundColor Cyan
         $repoRoot = $worktreePath
     } else {
         $repoRoot = $personRoot
@@ -345,13 +369,13 @@ try {
     Push-Location $repoRoot
     $guidesDir = Join-Path $repoRoot 'docs\fe-integration-guides'
     $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
-    # A detached checkout (a worktree at origin/dev, say) has no branch name a
+    # A detached checkout (a worktree at the base branch, say) has no branch name a
     # Bitbucket URL could use, so the links point at the commit instead.
     $head = (& git rev-parse HEAD).Trim()
-    $devHead = (& git rev-parse --verify --quiet origin/dev)
+    $devHead = (& git rev-parse --verify --quiet $baseRef)
     $browseRef =
         if ($branch -ne 'HEAD') { $branch }
-        elseif ($devHead -and $head -eq $devHead.Trim()) { 'dev' }
+        elseif ($devHead -and $head -eq $devHead.Trim()) { $baseBranch }
         else { $head }
     $originUrl = ConvertTo-BrowseUrl -Origin (& git remote get-url origin)
     $script:repoBrowseUrl = "$originUrl/src/$browseRef"
@@ -371,7 +395,7 @@ try {
         [pscustomobject]@{
             File       = [IO.Path]::GetFileNameWithoutExtension($_.Name)
             Path       = $_.FullName
-            Title      = $h1.Substring(2).Trim()
+            Title      = ConvertTo-RcloneName -Title $h1.Substring(2).Trim()
             Commit     = $stamp[0]
             CommitDate = [DateTimeOffset]::Parse($stamp[1])
         }
@@ -381,7 +405,7 @@ try {
     $guideTitles = @($guides | ForEach-Object Title)
 
     Write-Host "Publishing $($guides.Count) guides from '$browseRef' to Drive folder $FolderId via remote '$Remote'" -ForegroundColor Cyan
-    if ($browseRef -ne 'dev') { Write-Host "This is not 'dev'. The FE team reads these as the integration branch's truth — publish a feature branch only as a deliberate preview." -ForegroundColor Yellow }
+    if ($browseRef -ne $baseBranch) { Write-Host "This is not '$baseBranch'. The FE team reads these as the integration branch's truth — publish a feature branch only as a deliberate preview." -ForegroundColor Yellow }
     if ($DryRun) { Write-Host '(dry run — nothing will be created or uploaded)' -ForegroundColor Yellow }
 
     # ---- 2. What is already there -----------------------------------------------

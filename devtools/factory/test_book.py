@@ -20,6 +20,7 @@ import tomllib
 import unittest
 import unittest.mock
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -141,7 +142,8 @@ email-templates/
   -> designs
 """
 
-PINNED = {"book-plugins": {"source": {"source": "github", "repo": "owner/book-plugin", "ref": "v0.8.0"},
+PINNED = {"book-plugins": {"source": {"source": "github", "repo": "owner/book-plugin",
+                                          "ref": "v" + book.load_manifest()["plugin_pin"]},
                            "autoUpdate": False}}
 SETTINGS = {"attribution": {"commit": "", "pr": ""}, "extraKnownMarketplaces": PINNED,
             "enabledPlugins": {"book@book-plugins": True}, "hooks":{"PreToolUse": [{"matcher": MATCHER, "hooks": [
@@ -334,7 +336,7 @@ class EachCheck(BookCase):
         files = {"devtools/checks/x.py": b"x = 1\n"}
         self.write("devtools/checks/x.py", "x = 1\n")
         (self.root / book_config.LOCK).write_text(book_config.lock_text(files), encoding="utf-8")
-        version = {"book": {"book_version": "1.7.4"}}
+        version = {"book": {"book_version": "1.7.19"}}
 
         def statuses(extra: dict | None = None) -> list[str]:
             ctx = self.ctx()
@@ -632,9 +634,9 @@ class EachCheck(BookCase):
             line = next(l for l in book.n16_skills(self.ctx()) if l.element == "the book plugin is pinned to a release")
             return line.status, line.render()
 
-        self.assertEqual(book.OK, pin_status()[0], "the fixture pins v0.8.0, this template's plugin_min")
+        self.assertEqual(book.OK, pin_status()[0], "the fixture pins the release's own plugin_pin")
         source = {"source": "github", "repo": "owner/book-plugin"}
-        for ref, status in (("v9.0.0", book.OK), ("v0.3.0", book.WRONG), ("v0.4.0", book.WRONG), ("v0.5.0", book.WRONG), ("v0.5.1", book.WRONG), ("v0.6.0", book.WRONG), ("v0.6.1", book.WRONG), ("v0.7.0", book.WRONG), ("v0.7.1", book.WRONG), ("v0.7.2", book.WRONG),
+        for ref, status in (("v9.0.0", book.OK), ("v0.3.0", book.WRONG), ("v0.4.0", book.WRONG), ("v0.5.0", book.WRONG), ("v0.5.1", book.WRONG), ("v0.6.0", book.WRONG), ("v0.6.1", book.WRONG), ("v0.7.0", book.WRONG), ("v0.7.1", book.WRONG), ("v0.7.2", book.WRONG), ("v0.8.0", book.WRONG), ("v0.9.0", book.WRONG), ("v1.0.8", book.WRONG),
                             (None, book.WRONG),
                             ("main", book.WRONG),
                             ("e1e60175b0fbacdcc28342946e20b41461fe7d7a", book.CONFIRM),
@@ -853,12 +855,14 @@ class ExistingChecks(BookCase):
         lines = {l.element: l for l in book.run_existing(self.ctx())}
         self.assertEqual(lines["check-book.py"].status, book.MISSING)
 
-    def test_skipped_self_tests_are_not_passed(self):
+    def test_self_tests_not_run_are_never_passed_and_name_the_local_ci(self):
+        # Book D139: verify leaves the suites to the local CI; it says so, never OK.
         self.scripts()
         ctx = self.ctx()
         ctx.self_tests = False
         lines = {l.element: l for l in book.run_existing(ctx)}
-        self.assertEqual(lines["self-tests"].status, book.COULD_NOT)
+        self.assertEqual(lines["self-tests"].status, book.NA)
+        self.assertIn("ci-local.sh", lines["self-tests"].render())
 
 
 class Verdict(unittest.TestCase):
@@ -985,6 +989,20 @@ class Init(unittest.TestCase):
         params.write_text(f'[book]\n{answers}owners = [{{ name = "A", account_id = "acc-1" }}]\n', encoding="utf-8")
         self.assertEqual(book.load_params(params)["owners"], [{"name": "A", "account_id": "acc-1"}])
 
+    def test_lists_and_booleans_are_typed(self):
+        # A string protected_branches was joined character by character; the string "false" made CI live.
+        params = self.base / "book.toml"
+        for key, wrong, message in (("protected_branches", "dev, main", "protected_branches is a list"),
+                                    ("packs", "deploy", "packs is a list"),
+                                    ("ci_live", "false", "ci_live is true or false")):
+            with self.subTest(key):
+                values = dict(PARAMS, **{key: wrong})
+                params.write_text("[book]\n" + "".join(f"{k} = {json.dumps(v)}\n" for k, v in values.items()),
+                                  encoding="utf-8")
+                with self.assertRaises(book.BookError) as raised:
+                    book.load_params(params)
+                self.assertIn(message, str(raised.exception))
+
     def test_the_title_is_an_answer_and_dotted_names_are_allowed(self):
         params = self.base / "book.toml"
         answers = {k: v for k, v in PARAMS.items() if k != "title"}
@@ -1084,6 +1102,144 @@ class InstalledSettings(unittest.TestCase):
         self.assertEqual(settings["book"], {"name": "Acme", "size_warning": 1500})
         self.assertEqual(settings["review_scope"]["always"], ["B0"])
         self.assertEqual(settings["code_rules"][0]["id"], "no-print")
+
+
+class PinAndHost(unittest.TestCase):
+    """Book D141: an older pin than the release's own is named, and the owner checks follow the Git host."""
+
+    def settings(self, ref: str) -> str:
+        return json.dumps({"extraKnownMarketplaces": {"book-plugins": {"source": {"source": "github",
+                                                                                  "repo": "o/book-plugin", "ref": ref}}}})
+
+    def test_a_pin_older_than_the_release_s_own_is_named(self):
+        line = book.plugin_pin_line(self.settings("v1.0.12"), "book@book-plugins", "1.0.9", "1.0.17")
+        self.assertEqual(line.status, book.CONFIRM)
+        self.assertIn("v1.0.17", line.render())
+        self.assertEqual(book.plugin_pin_line(self.settings("v1.0.17"), "book@book-plugins", "1.0.9", "1.0.17").status,
+                         book.OK)
+
+    def test_this_repository_pins_the_release_its_manifest_names(self):
+        # About this repository's own configuration: the release steps move both together (RELEASING.md).
+        settings = json.loads((HERE.parents[1] / ".claude/settings.json").read_text(encoding="utf-8"))
+        ref = settings["extraKnownMarketplaces"]["book-plugins"]["source"]["ref"]
+        self.assertEqual(ref, "v" + book.load_manifest()["plugin_pin"])
+
+    def test_the_host_is_read_from_origin(self):
+        def ctx(url, code=0, packs=()):
+            return SimpleNamespace(root=HERE, run=lambda *a, **k: (code, url), config={"book": {"packs": list(packs)}})
+        self.assertTrue(book.on_bitbucket(ctx("https://bitbucket.org/team/app.git")))
+        self.assertFalse(book.on_bitbucket(ctx("https://github.com/o/r.git")))
+        self.assertIsNone(book.on_bitbucket(ctx("", 2)))
+        # An ssh alias names no host; the bitbucket pack says it is Bitbucket (Book D149).
+        self.assertFalse(book.on_bitbucket(ctx("git@bb-work:team/app.git")))
+        self.assertTrue(book.on_bitbucket(ctx("git@bb-work:team/app.git", packs=["bitbucket"])))
+
+
+class BrownfieldSettings(unittest.TestCase):
+    """Book D141: a kept .claude/settings.json gets a merged proposal beside it, the project's hooks kept."""
+
+    def test_the_proposal_keeps_the_projects_hooks_and_adds_the_books(self):
+        with tempfile.TemporaryDirectory() as folder:
+            existing = Path(folder) / "settings.json"
+            existing.write_text(json.dumps({"hooks": {"PostToolUse": [{"matcher": "Edit", "hooks": []}],
+                                                      "PreToolUse": [{"matcher": "Bash", "hooks": ["mine"]}]},
+                                            "permissions": {"allow": ["Read"]}}), encoding="utf-8")
+            book_settings = json.dumps({"hooks": {"PreToolUse": [{"matcher": "Edit|Bash", "hooks": ["guard"]}]},
+                                        "extraKnownMarketplaces": {"book-plugins": {"source": {"ref": "v1"}}},
+                                        "enabledPlugins": {"book@book-plugins": True}}).encode("utf-8")
+            line = book.settings_proposal(existing, book_settings)
+            merged = json.loads((Path(folder) / "settings.book-proposal.json").read_text(encoding="utf-8"))
+        self.assertEqual(line.status, book.CONFIRM)
+        self.assertEqual([e["hooks"] for e in merged["hooks"]["PreToolUse"]], [["guard"], ["mine"]])
+        self.assertIn("PostToolUse", merged["hooks"])
+        self.assertEqual(merged["permissions"], {"allow": ["Read"]})
+        self.assertTrue(merged["enabledPlugins"]["book@book-plugins"])
+
+
+class NoFsdYet(BookCase):
+    """Book D141: `fsd_link = "none"` leaves no FSD snapshot to ask for."""
+
+    def test_no_fsd_makes_the_snapshot_check_not_applicable(self):
+        self.assertIn(book.NO_FSD, book.fill_skeleton("FSD: {{fsd_link}}", dict(PARAMS, fsd_link="none")))
+        (self.root / "requirements/fsd").mkdir(parents=True, exist_ok=True)
+        for leftover in (self.root / "requirements/fsd").iterdir():
+            leftover.unlink()
+        (self.root / "requirements/read-me.txt").write_text(f"FSD (specification document): {book.NO_FSD}",
+                                                            encoding="utf-8")
+        statuses = {line.element: line.status for line in book.n14_snapshots(self.ctx())}
+        self.assertEqual(statuses["requirements/fsd/ snapshot names"], book.NA)
+
+
+class VerifySelfTests(BookCase):
+    """Book D139: a first `book verify` ran the template's self-test suites for ~20 minutes; the local CI runs them."""
+
+    def test_without_the_flag_the_suites_are_not_applicable_and_with_it_they_run(self):
+        parser = __import__("argparse").ArgumentParser()
+        book.add_parser(parser.add_subparsers(dest="command"))
+        self.assertFalse(parser.parse_args(["book", "verify"]).self_tests)
+        self.assertTrue(parser.parse_args(["book", "verify", "--self-tests"]).self_tests)
+        ctx = __import__("dataclasses").replace(self.ctx(), self_tests=False)
+        with unittest.mock.patch.object(book, "existing_checks", return_value=[]):
+            lines = book.run_existing(ctx)
+        line = next(line for line in lines if line.element == "self-tests")
+        self.assertEqual(line.status, book.NA)
+        self.assertIn("book verify --self-tests", line.render())
+
+
+class ExecutableWithoutGit(unittest.TestCase):
+    """Book D137: a template copy that is no git checkout keeps no modes; its hooks must still be executable."""
+
+    def test_without_git_the_hooks_and_shell_scripts_are_executable(self):
+        repo = HERE.parents[1]
+        no_git = lambda *_args, **_kwargs: (128, "fatal: not a git repository")  # noqa: E731
+        config = {"book": {"name": "Acme", "slug": "acme", "env_prefix": "ACME", "stack": "none", "packs": []}}
+        params = dict(book.target_params(config), name="Acme")
+        found = book.executable_in_template(repo, book.load_manifest(), params, [], no_git)
+        self.assertIn(".githooks/pre-commit", found)
+        self.assertIn(".githooks/commit-msg", found)
+        self.assertIn("devtools/checks/ci-local.sh", found)
+        self.assertNotIn("devtools/factory/book.py", found)
+
+
+class ShippedImports(unittest.TestCase):
+    """
+    Book D125: init did not ship devtools/factory/deltas.py, which factory.py imports, so `book` failed with
+    ModuleNotFoundError in every new project while the template's own copy ran. Every local module a shipped
+    Python file imports is shipped too: for the core and with every pack. (About this repository's template.)
+    """
+    REPO = HERE.parents[1]
+    FOLDERS = ("devtools/factory", "devtools/checks", "devtools/skills")
+
+    def local_imports(self, path: Path) -> set[str]:
+        import ast
+        names: set[str] = set()
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                names |= {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                names.add(node.module.split(".")[0])
+        return names
+
+    def missing(self, packs: list[str]) -> list[str]:
+        sources = book.template_sources(self.REPO, book.load_manifest(), packs)
+        shipped = {rel for rel, _ in sources}
+        gaps = []
+        for rel, source in sources:
+            if not rel.endswith(".py"):
+                continue
+            folders = {Path(rel).parent.as_posix(), *self.FOLDERS}
+            for name in sorted(self.local_imports(source)):
+                for folder in sorted(folders):
+                    module = f"{folder}/{name}.py"
+                    if (self.REPO / module).is_file() and module not in shipped:
+                        gaps.append(f"{rel} imports {module}, which init does not ship")
+        return sorted(set(gaps))
+
+    def test_every_local_module_a_shipped_script_imports_is_shipped(self):
+        packs = sorted(p.name for p in (self.REPO / book.PACKS_DIR).iterdir() if p.is_dir())
+        for chosen in ([], packs):
+            with self.subTest(packs=chosen):
+                self.assertEqual(self.missing(chosen), [])
 
 
 class TemplateDocsSince(unittest.TestCase):
@@ -1749,6 +1905,47 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(self.read("devtools/checks/tool.py"), "print('Acme tool, v1')\n", "kept, for a person")
         self.assertEqual(self.read(".claude/skills/s/SKILL.md"), "# Acme skill, v1, with our own step\n")
         self.assertTrue((self.target / "devtools/checks/new.py").is_file(), "a new file overwrites nothing")
+        # Book D136: the version and the lock stay, or the next run would take the kept files for the project's own.
+        self.assertEqual(tomllib.loads(self.read("devtools/factory/factory.toml"))["book_version"], "1.0.0")
+        self.assertIn("book_version stays 1.0.0 and the lock is not written", report)
+
+    def test_with_no_installed_version_apply_stamps_no_version_and_writes_no_lock(self):
+        # Book D157: stamping the new version would take every kept (UNKNOWN) file for the project's own change.
+        config = self.target / "devtools/factory/factory.toml"
+        config.write_text(self.read("devtools/factory/factory.toml").replace('book_version = "1.0.0"\n', ""),
+                          encoding="utf-8", newline="\n")
+        (self.target / "devtools/factory/book-template/manifest.toml").unlink()
+        lock = self.target / book_config.LOCK
+        lock_before = lock.read_bytes() if lock.is_file() else None
+        report = self.upgrade(apply=True)
+        self.assertIn("installed unknown", report.splitlines()[0])
+        self.assertIn("UNKNOWN   devtools/checks/tool.py", report.splitlines())
+        self.assertNotIn("book_version", tomllib.loads(self.read("devtools/factory/factory.toml")))
+        self.assertEqual(lock.read_bytes() if lock.is_file() else None, lock_before, "the lock is not written")
+        self.assertIn("a person must set book_version", report)
+        self.assertNotIn("-> 1.1.0", report)
+
+    def test_set_book_key_replaces_and_removes_a_multi_line_array_whole(self):
+        # Book D156: a wrapped array once left its item lines behind, and factory.toml no longer parsed.
+        config = self.target / "devtools/factory/factory.toml"
+        wrapped = '[book]\npending_merge = [\n  "a.md",  # first ] [\n  "b]c.md",\n]\npending_merge_for = "1.1.0"\n'
+        config.write_text(self.read("devtools/factory/factory.toml").replace("[book]\n", wrapped, 1),
+                          encoding="utf-8", newline="\n")
+        book.set_book_key(config, "pending_merge", ["d.md"])
+        text = self.read("devtools/factory/factory.toml")
+        self.assertIn('[book]\npending_merge = ["d.md"]\npending_merge_for = "1.1.0"\n', text)
+        self.assertEqual(tomllib.loads(text)["book"]["pending_merge"], ["d.md"])
+        config.write_text(text.replace('pending_merge = ["d.md"]\n', wrapped.split("\n", 1)[1].rsplit(
+            "pending_merge_for", 1)[0]), encoding="utf-8", newline="\n")
+        book.set_book_key(config, "pending_merge", None)
+        text = self.read("devtools/factory/factory.toml")
+        self.assertIn('[book]\npending_merge_for = "1.1.0"\n', text)
+        self.assertNotIn("a.md", text)
+        self.assertNotIn("pending_merge", tomllib.loads(text)["book"])
+
+    def test_the_apply_message_says_which_files_are_left_unstaged(self):
+        # Book D135: "Updated N, created M (staged)" read as if the updated files were staged too.
+        self.assertIn("(left unstaged: review them with `git diff`, then stage them)", self.upgrade(apply=True))
 
     def test_a_rename_stub_is_offered_only_for_a_name_the_installed_version_had(self):
         stub = ("---\nname: {0}\ndescription: Renamed to /book:{0}, in the book plugin.\n"
@@ -1827,6 +2024,8 @@ class Upgrade(unittest.TestCase):
     def test_a_new_hook_keeps_its_executable_bit_through_apply(self):
         self.write(self.target, ".claude/skills/s/SKILL.md", "# Acme skill, v2\n")  # no conflict left
         self.write(self.template, ".githooks/post-merge", "#!/bin/sh\necho merged\n")
+        # Executable on disk too: off Windows git takes the mode from the file whenever it is added again.
+        (self.template / ".githooks/post-merge").chmod(0o755)
         git(self.template, "add", "--", ".githooks/post-merge")
         git(self.template, "update-index", "--chmod=+x", "--", ".githooks/post-merge")
         self.release("1.2.0", {}, copy=(".githooks/*",))
@@ -1973,6 +2172,15 @@ def is_template_source() -> bool:
 
 
 class TheRealTemplate(unittest.TestCase):
+    def test_the_devtools_readme_skeleton_keeps_step_with_the_live_copy(self):
+        # Book D164: a new Book got the tooling docs of an older release. Only the private-settings line differs.
+        root = HERE.parents[1]
+        live = (root / "devtools/README.md").read_text(encoding="utf-8")
+        skeleton = (root / "devtools/factory/book-template/skeletons/devtools-README.md.tmpl").read_text(encoding="utf-8")
+        live = re.sub(r"`~/\.boilerplate/local\.toml`, or wherever `BOILERPLATE_LOCAL_SETTINGS` points \(.*?\)\.",
+                      "`~/.{{slug}}/local.toml`, or wherever `{{env_prefix}}LOCAL_SETTINGS` points.", live, flags=re.S)
+        self.assertEqual(skeleton, live, "regenerate the skeleton from devtools/README.md, the placeholders kept")
+
     def test_every_path_the_manifest_names_exists(self):
         root = HERE.parents[1]
         missing = [p for p in book.expand(root, MANIFEST["copy"]["book"]) if not (root / p).is_file()]
@@ -2217,17 +2425,147 @@ class TheRealTemplate(unittest.TestCase):
     def test_the_skeletons_parse_once_filled(self):
         import tomllib
         text = (HERE / "book-template/skeletons/factory.toml.tmpl").read_text(encoding="utf-8")
-        filled = tomllib.loads(book.fill_skeleton(text, dict(PARAMS)))
+        filled = tomllib.loads(book.fill_skeleton(text, dict(PARAMS, packs=["fe-guides"])))
         self.assertEqual(filled["fe_guides"]["drive_folder_id"], "<FILL-FE-DRIVE-FOLDER-ID>", "never a guessed folder")
+        # Book D138: without the fe-guides pack nothing publishes to Drive, so the folder is no slot to fill.
+        filled = tomllib.loads(book.fill_skeleton(text, dict(PARAMS, packs=[])))
+        self.assertEqual(filled["fe_guides"]["drive_folder_id"], "")
         filled = tomllib.loads(book.fill_skeleton(text, dict(PARAMS, owners=[{"name": "A", "account_id": "1"}],
                                                              fe_drive_folder_id="F9")))
         self.assertEqual(filled["fe_guides"]["drive_folder_id"], "F9")
+
+
+class ReleaseScript(unittest.TestCase):
+    """devtools/release.py bumps every place that names the release, on a copy."""
+
+    FILES = ("devtools/factory/book-template/manifest.toml", "devtools/factory/factory.toml",
+             "devtools/factory/test_book.py", "devtools/factory/test_book_config.py", ".claude/settings.json")
+
+    def test_it_bumps_the_version_and_the_pin_everywhere_and_nothing_else(self):
+        repo = HERE.parents[1]
+        current = MANIFEST["version"]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for rel in self.FILES:
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(repo / rel, root / rel)
+            done = subprocess.run([sys.executable, str(repo / "devtools/release.py"), "9.9.9", "--plugin", "9.0.0",
+                                   "--root", folder], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            manifest = (root / self.FILES[0]).read_text(encoding="utf-8")
+            self.assertIn('version = "9.9.9"', manifest)
+            self.assertIn('plugin_pin = "9.0.0"', manifest)
+            self.assertIn('book_version = "9.9.9"', (root / self.FILES[1]).read_text(encoding="utf-8"))
+            config_tests = (root / self.FILES[3]).read_text(encoding="utf-8")
+            self.assertEqual(config_tests.count('"book_version": "9.9.9"'), 3)
+            self.assertIn('"book_version": "1.5.0"', config_tests, "an older version a test names stays")
+            self.assertNotIn(f'"book_version": "{current}"', config_tests)
+            self.assertIn('"ref": "v9.0.0"', (root / self.FILES[4]).read_text(encoding="utf-8"))
+
+    def test_check_writes_nothing_and_a_bad_version_is_refused(self):
+        repo = HERE.parents[1]
+        before = (repo / self.FILES[0]).read_bytes()
+        done = subprocess.run([sys.executable, str(repo / "devtools/release.py"), "9.9.9", "--check"],
+                              capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((repo / self.FILES[0]).read_bytes(), before)
+        bad = subprocess.run([sys.executable, str(repo / "devtools/release.py"), "1.7"], capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
+        same = subprocess.run([sys.executable, str(repo / "devtools/release.py"), MANIFEST["version"], "--check"],
+                              capture_output=True, text=True)
+        self.assertEqual(same.returncode, 2, "a version no newer than the current one is refused (Book D150)")
+
+    def test_a_plugin_pin_no_newer_than_the_current_one_is_refused(self):
+        # Book D162: --plugin once took an older release, or the same one by mistake.
+        repo = HERE.parents[1]
+        pin = MANIFEST["plugin_pin"]
+        major, minor, patch = (int(part) for part in pin.split("."))
+        older = f"{major}.{minor}.{patch - 1}" if patch else f"{major}.{minor - 1}.99" if minor else "0.0.0"
+
+        def release(*extra: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(repo / "devtools/release.py"), "9.9.9", "--check", *extra],
+                                  capture_output=True, text=True, encoding="utf-8")
+        for plugin, extra, code in ((older, (), 2), (older, ("--allow-same-plugin",), 2), (pin, (), 2),
+                                    (pin, ("--allow-same-plugin",), 0), ("99.0.0", (), 0)):
+            with self.subTest(plugin=plugin, extra=extra):
+                done = release("--plugin", plugin, *extra)
+                self.assertEqual(done.returncode, code, done.stderr)
+        self.assertIn("--allow-same-plugin", release("--plugin", pin).stderr)
 
 
 if not is_template_source():
     # These two install from this repository as the source; only the boilerplate's own files can be.
     del TheRealTemplate.test_every_path_the_manifest_names_exists
     del TheRealTemplate.test_init_installs_each_stack_and_pack_from_the_real_template
+    # A project's devtools/README.md is its own, filled from the skeleton.
+    del TheRealTemplate.test_the_devtools_readme_skeleton_keeps_step_with_the_live_copy
+    # About the template's own copy list: a project's book-template is a copy it never installs from (Book D145).
+    del ShippedImports.test_every_local_module_a_shipped_script_imports_is_shipped
+    # About the template's own settings: a project may pin another plugin release, which verify only names (Book D146).
+    del PinAndHost.test_this_repository_pins_the_release_its_manifest_names
+    # devtools/release.py is the template's own tool; a project carries no copy.
+    del ReleaseScript.test_it_bumps_the_version_and_the_pin_everywhere_and_nothing_else
+    del ReleaseScript.test_check_writes_nothing_and_a_bad_version_is_refused
+    del ReleaseScript.test_a_plugin_pin_no_newer_than_the_current_one_is_refused
+
+
+class AnotherRepositoryPrivateSettingsTests(unittest.TestCase):
+    """`book init --target` and `verify --target`, run from a template copy (`/book:setup` from a downloaded
+    release): N18 judges the target's own private settings, not "could not check", so a new Book is not
+    NOT READY only because the template's copy ran the check."""
+
+    def run_main(self, step: str, folder: str, **kwargs) -> object:
+        seen = []
+
+        def verify(ctx):
+            seen.append(ctx.private)
+            return "report", True
+
+        args = SimpleNamespace(step=step, target=folder, params="", no_verify=False, no_self_tests=True)
+        with unittest.mock.patch.object(book, "verify", verify), \
+                unittest.mock.patch.object(book, "load_target_config", return_value={}), \
+                unittest.mock.patch.object(book, "init", return_value=("created", True)), \
+                unittest.mock.patch.object(book, "load_params", return_value={}):
+            book.main(HERE.parents[1], {}, args, {"file": "present", "keys": {}, "of": "the template"}, **kwargs)
+        return seen[0]
+
+    def test_init_and_verify_of_another_repository_judge_its_own_private_settings(self):
+        theirs = {"file": "absent", "keys": {}}
+        asked = []
+        with tempfile.TemporaryDirectory() as folder:
+            for step in ("init", "verify"):
+                with self.subTest(step):
+                    self.assertEqual(self.run_main(step, folder, private_for=lambda t: asked.append(t) or theirs),
+                                     theirs)
+                    self.assertEqual(asked[-1], Path(folder).resolve())
+
+    def test_without_a_reader_another_repository_is_still_not_judged_by_the_template_s_settings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertIsNone(self.run_main("verify", folder))
+
+
+class SkillsPipelineStepTests(unittest.TestCase):
+    """Book 1.7.5: the skill scripts' self-tests skipped the Drive publisher's tests in the pipeline (no
+    PowerShell in python:3.12-alpine) and plain unittest passed anyway; only local CI proved them."""
+
+    PIPELINE = HERE / "book-template/packs/bitbucket/bitbucket-pipelines.yml"
+
+    def step(self, anchor: str) -> str:
+        text = self.PIPELINE.read_text(encoding="utf-8")
+        start = text.index(f"- step: &{anchor}\n")
+        end = text.find("\n    - step: &", start + 1)
+        return text[start:end if end != -1 else len(text)]
+
+    def test_the_skill_scripts_run_where_powershell_is_and_a_skip_fails(self):
+        step = self.step("skills-self-test")
+        self.assertRegex(step, r"image: mcr\.microsoft\.com/powershell:[\d.]+-alpine-[\d.]+\n")
+        self.assertIn("python3 devtools/checks/run-self-tests.py devtools/skills\n", step)
+        self.assertNotIn("devtools/skills", self.step("guard-self-test"))
+
+    def test_the_step_runs_wherever_the_other_self_tests_run(self):
+        text = self.PIPELINE.read_text(encoding="utf-8")
+        self.assertEqual(text.count("- step: *guard-self-test\n"), text.count("- step: *skills-self-test\n"))
+        self.assertEqual(text.count("- step: *skills-self-test\n"), 2)
 
 
 if __name__ == "__main__":

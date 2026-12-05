@@ -4,7 +4,7 @@ book verify|init|upgrade — whether this repository's Book is set up, setting o
 The Book is the documentation, requirements and AI-rules architecture every session works inside:
 the instruction files, the owner documents, `requirements/`, the hooks, the guard and the checks.
 
-    book verify [--target <repo>] [--no-self-tests]
+    book verify [--target <repo>] [--self-tests]
     book init --params <book.toml> [--target <repo>]
     book upgrade --target <repo> [--apply]
 
@@ -697,6 +697,15 @@ def n13_requirements(ctx: Context) -> list[Line]:
     return lines
 
 
+NO_FSD = "none - the project has no FSD yet"
+
+
+def no_fsd(ctx: Context) -> bool:
+    """Whether the requirements index says the project has no FSD (`fsd_link = "none"` at init)."""
+    index = ctx.root / "requirements/read-me.txt"
+    return index.is_file() and NO_FSD in index.read_text(encoding="utf-8", errors="replace")
+
+
 def n14_snapshots(ctx: Context) -> list[Line]:
     lines = []
     sources = ctx.config.get("requirements", {}).get("sources") or {}
@@ -714,11 +723,25 @@ def n14_snapshots(ctx: Context) -> list[Line]:
         versions = sorted(int(SNAPSHOT_NAME.match(f).group(1)) for f in files if SNAPSHOT_NAME.match(f))
         if odd:
             lines.append(Line(WRONG, name, f"not \"<Name> - V<n>.<ext>\": {sample(odd)}", "N14"))
+        elif not versions and rel == sources.get("fsd_dir", "requirements/fsd").rstrip("/") and no_fsd(ctx):
+            # Book D141: `fsd_link = "none"` - the project has no FSD (yet), so there is no snapshot to ask for.
+            lines.append(Line(NA, name, "the project has no FSD (requirements/read-me.txt says so)", "N14"))
         elif not versions:
             lines.append(Line(TO_FILL, name, "no snapshot yet", "N14"))
         else:
             lines.append(Line(OK, name, f"highest V{versions[-1]}", "N14"))
     return lines
+
+
+def on_bitbucket(ctx: Context) -> bool | None:
+    """Whether the repository's `origin` is on Bitbucket; None when it has no origin yet (Book D141). The
+    bitbucket pack says so too: an ssh alias (`git@bb-work:team/x.git`) names no host (Book D149)."""
+    if "bitbucket" in (ctx.config.get("book", {}).get("packs") or []):
+        return True
+    code, out = ctx.run(["git", "remote", "get-url", "origin"], ctx.root, 30)
+    if code != 0 or not out.strip():
+        return None
+    return "bitbucket.org" in out.lower()
 
 
 def n15_factory_config(ctx: Context) -> list[Line]:
@@ -736,7 +759,7 @@ def n15_factory_config(ctx: Context) -> list[Line]:
         problems.append("[guard] ask and ask_except differ from [ai_files] paths and except")
     owners = [o for o in ai.get("owners", []) if isinstance(o, dict) and o.get("account_id")
               and not FILL.search(str(o.get("account_id")))]
-    if not owners:
+    if not owners and on_bitbucket(ctx) is not False:
         fill.append("[ai_files] owners (each owner runs `book pr whoami`)")
     notes = (ctx.config.get("deploy") or {}).get("notes") or {}
     if notes:
@@ -815,7 +838,8 @@ def n16_skills(ctx: Context) -> list[Line]:
         lines.append(Line(OK, "the book plugin is enabled", plugin) if enabled else
                      Line(MISSING, "the book plugin is enabled", f".claude/settings.json enabledPlugins {plugin}"))
         if enabled:
-            lines.append(plugin_pin_line(settings, plugin, plugin_floor(ctx.manifest)))
+            lines.append(plugin_pin_line(settings, plugin, plugin_floor(ctx.manifest),
+                                         str(ctx.manifest.get("plugin_pin") or "")))
     return lines
 
 
@@ -846,7 +870,7 @@ def plugin_ref(settings: str, plugin: str) -> tuple[bool, str]:
     return True, str((source.get("ref") if isinstance(source, dict) else "") or "")
 
 
-def plugin_pin_line(settings: str, plugin: str, plugin_min: str) -> Line:
+def plugin_pin_line(settings: str, plugin: str, plugin_min: str, pinned: str = "") -> Line:
     """
     The book plugin is pinned to a release (Book D39): a marketplace with no `ref`, or a branch, hands each new plugin
     release to the project with no pull request, and a release older than the template's `plugin_min` lacks what
@@ -862,6 +886,10 @@ def plugin_pin_line(settings: str, plugin: str, plugin_min: str) -> Line:
         if version_key(plugin_min) and version_key(tag.group(1)) < version_key(plugin_min):
             return Line(WRONG, name, f"{ref} is older than this template's plugin_min {plugin_min}: move `ref` to "
                                      f"v{plugin_min} or later in a pull request")
+        if version_key(pinned) and version_key(tag.group(1)) < version_key(pinned):
+            # Book D141: above plugin_min, but older than the release this Book ships with (a kept settings file).
+            return Line(CONFIRM, name, f"{ref}, older than v{pinned}, which this Book release pins: move `ref` to "
+                                       f"v{pinned} in a pull request")
         return Line(OK, name, ref)
     if COMMIT_SHA.fullmatch(ref):
         return Line(CONFIRM, name, f"a commit, {ref[:12]}: check it holds plugin {plugin_min or 'a release'} or later")
@@ -1087,7 +1115,10 @@ def run_existing(ctx: Context) -> list[Line]:
         for folder in folders:
             jobs.append((f"run-self-tests.py {folder}", ["devtools/checks/run-self-tests.py", folder], SELF_TEST_SECONDS))
     else:
-        lines.append(Line(COULD_NOT, "self-tests", "skipped by --no-self-tests; not passed", "E"))
+        # A first verify took ~20 minutes running the template's own suites (Book D139): the local CI runs them
+        # before every pull request, so here they run only when asked.
+        lines.append(Line(NA, "self-tests", "not run here: the local CI runs them (`sh devtools/checks/ci-local.sh`); "
+                                            "`book verify --self-tests` runs them now", "E"))
     with ThreadPoolExecutor(max_workers=4) as pool:
         lines += list(pool.map(lambda job: run_script(ctx, *job), jobs))
     return lines
@@ -1120,8 +1151,13 @@ def verify(ctx: Context) -> tuple[str, bool]:
             line.code = line.code or code
         lines += found
     lines += run_existing(ctx)
-    lines.append(Line(CONFIRM, "AI-file owners are default reviewers on the base", "a person checks the "
-                      "repository settings in Bitbucket; no tool reads them", "N21"))
+    if on_bitbucket(ctx) is False:
+        # Book D141: the owners' review is a Bitbucket setting; elsewhere the Book's AI-files commands do not run.
+        lines.append(Line(NA, "AI-file owners are default reviewers on the base", "the Git host is not Bitbucket: "
+                          "`book ai-files` and `book pr` work with Bitbucket only", "N21"))
+    else:
+        lines.append(Line(CONFIRM, "AI-file owners are default reviewers on the base", "a person checks the "
+                          "repository settings in Bitbucket; no tool reads them", "N21"))
     version = (ctx.manifest.get("version") or "none")
     target_version = (load_manifest(ctx.root / "devtools/factory/book-template").get("version")
                       if (ctx.root / "devtools/factory/book-template/manifest.toml").is_file() else None)
@@ -1163,6 +1199,14 @@ def load_params(path: Path) -> dict:
         raise BookError(f"The parameter file has no answer for: {', '.join(missing)}. Ask the person; "
                         "an empty string means \"not yet\", and leaves a slot to fill.")
     params.setdefault("packs", [])
+    # Types first: a string where a list belongs is split into characters, and the string "false" is true.
+    if not isinstance(params["packs"], list) or not all(isinstance(p, str) for p in params["packs"]):
+        raise BookError('packs is a list: packs = ["deploy", "fe-guides"], or [] for none.')
+    if not isinstance(params["protected_branches"], list) or not all(
+            isinstance(b, str) and b for b in params["protected_branches"]):
+        raise BookError('protected_branches is a list of branch names: protected_branches = ["dev", "qa", "main"].')
+    if not isinstance(params["ci_live"], bool):
+        raise BookError("ci_live is true or false, unquoted.")
     owners = params["owners"]
     if not isinstance(owners, list) or not all(
             isinstance(o, dict) and set(o) == {"name", "account_id"} and all(isinstance(v, str) for v in o.values())
@@ -1222,18 +1266,22 @@ def fill_skeleton(text: str, params: dict) -> str:
     owners = params.get("owners") or []
     owners_toml = ",\n".join(f'    {{ name = "{o.get("name", "")}", account_id = "{o.get("account_id", "")}" }}'
                              for o in owners) or '    # <!-- FILL: { name = "...", account_id = "..." } per owner -->'
+    no_tracker = str(params.get("jira_site") or "").strip().lower() == "none"
     values = {
         "name": params["name"], "title": params["title"], "slug": params["slug"], "env_prefix": params["env_prefix"],
         "base_branch": params["base_branch"], "base_ref": f"origin/{params['base_branch']}",
         "stack": params["stack"], "packs": ", ".join(json.dumps(p) for p in params.get("packs") or []),
         "protected_branches": ", ".join(f'"{b}"' for b in params["protected_branches"]),
         "protected_list": ", ".join(f"`{b}`" for b in params["protected_branches"]),
-        "jira_site": params["jira_site"] or "<!-- FILL: Jira site, or remove [jira] -->",
-        "jira_key": params["jira_key"] or "<!-- FILL: Jira project key -->",
+        # "none": the project keeps no Jira, so no slot is left to fill (Book D138); "" still means "not yet".
+        "jira_site": "" if no_tracker else params["jira_site"] or "<!-- FILL: Jira site, or remove [jira] -->",
+        "jira_key": "" if no_tracker else params["jira_key"] or "<!-- FILL: Jira project key -->",
         "fsd_label": params["fsd_label"] or "FSD",
-        "fsd_link": params["fsd_link"] or "<link>",
+        "fsd_link": NO_FSD if str(params["fsd_link"]).strip().lower() == "none" else params["fsd_link"] or "<link>",
         "local_ci_required": "false" if params["ci_live"] else "true",
-        "fe_drive_folder_id": params["fe_drive_folder_id"] or "<FILL-FE-DRIVE-FOLDER-ID>",
+        # Only the fe-guides pack publishes to Drive: without it the folder id is no slot (Book D138).
+        "fe_drive_folder_id": params["fe_drive_folder_id"] or (
+            "<FILL-FE-DRIVE-FOLDER-ID>" if "fe-guides" in (params.get("packs") or []) else ""),
         "owners_toml": owners_toml,
         "book_version": str(params.get("book_version") or "<!-- FILL: the template version -->"),
         "pack_instruction_rows": params.get("pack_instruction_rows") or "",
@@ -1304,6 +1352,35 @@ def skeleton_map(manifest: dict, packs: list[str]) -> dict[str, str]:
     return skeletons
 
 
+SETTINGS_PROPOSAL = ".claude/settings.book-proposal.json"
+
+
+def settings_proposal(existing: Path, book_settings: bytes) -> Line:
+    """
+    A brownfield repository's own .claude/settings.json is kept, so the Book's guard hook, marketplace and plugin
+    are not wired in (Book D141). Beside it, the two merged: the project's settings with the Book's PreToolUse
+    entry first, its marketplace and its plugin added - for a person to read and move over.
+    """
+    try:
+        mine = json.loads(existing.read_text(encoding="utf-8"))
+        book = json.loads(book_settings.decode("utf-8"))
+    except (OSError, ValueError):
+        return Line(CONFIRM, SETTINGS_PROPOSAL, "the kept .claude/settings.json is not JSON: merge the Book's hook, "
+                                                "marketplace and plugin by hand")
+    merged = dict(mine)
+    hooks = dict(merged.get("hooks") or {})
+    theirs = list(hooks.get("PreToolUse") or [])
+    ours = list((book.get("hooks") or {}).get("PreToolUse") or [])
+    hooks["PreToolUse"] = ours + [entry for entry in theirs if entry not in ours]
+    merged["hooks"] = hooks
+    for key in ("extraKnownMarketplaces", "enabledPlugins"):
+        merged[key] = {**(merged.get(key) or {}), **(book.get(key) or {})}
+    proposal = existing.parent / Path(SETTINGS_PROPOSAL).name
+    proposal.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+    return Line(CONFIRM, SETTINGS_PROPOSAL, "the project's settings with the Book's guard hook, marketplace and plugin "
+                                            "added: read it, move it over .claude/settings.json, and delete it")
+
+
 def init(target: Path, params: dict, manifest: dict, template_root: Path, run: Runner = real_runner) -> tuple[str, bool]:
     if not (target / ".git").exists():
         raise BookError(f"{target} is not a git repository: run `git init` (or clone it) first.")
@@ -1315,6 +1392,8 @@ def init(target: Path, params: dict, manifest: dict, template_root: Path, run: R
         dest = target / dest_rel
         if dest.exists():
             lines.append(Line(KEPT, dest_rel))
+            if dest_rel == ".claude/settings.json" and source.is_file():
+                lines.append(settings_proposal(dest, rendered(rel, source, template_root, manifest, pairs)))
             continue
         if not source.is_file():
             lines.append(Line(MISSING, dest_rel, f"the template has no {rel}"))
@@ -1641,8 +1720,45 @@ def stamp_version(path: Path, version: str) -> None:
     path.write_bytes(text.encode("utf-8"))
 
 
+def value_end(lines: list[str], at: int) -> int:
+    """The last line of the TOML value whose key is on `lines[at]`: an array, inline table or multi-line
+    string can run over several lines. Brackets are counted outside strings and comments."""
+    text = lines[at].split("=", 1)[1] if "=" in lines[at] else ""
+    depth, quote, i = 0, "", 0
+    row = at
+    while True:
+        while i < len(text):
+            if quote:
+                if quote in ('"', '"""') and text[i] == "\\":
+                    i += 2
+                    continue
+                if text.startswith(quote, i):
+                    i += len(quote)
+                    quote = ""
+                    continue
+                i += 1
+                continue
+            for mark in ('"""', "'''", '"', "'"):
+                if text.startswith(mark, i):
+                    quote = mark
+                    i += len(mark)
+                    break
+            else:
+                if text[i] == "#":
+                    break
+                depth += {"[": 1, "{": 1, "]": -1, "}": -1}.get(text[i], 0)
+                i += 1
+        if (depth <= 0 and quote not in ('"""', "'''")) or row + 1 >= len(lines):
+            return row
+        if quote in ('"', "'"):  # a one-line string left open: the line is malformed; stop at it
+            return row
+        row += 1
+        text, i = lines[row], 0
+
+
 def set_book_key(path: Path, key: str, value: str | list[str] | None) -> None:
-    """Set (or, with None, remove) a one-line key of factory.toml's [book] table, keeping every other byte."""
+    """Set (or, with None, remove) a key of factory.toml's [book] table, keeping every other byte. A value
+    written over several lines (an array a person wrapped) is replaced or removed whole."""
     text = path.read_bytes().decode("utf-8")
     newline = "\r\n" if "\r\n" in text else "\n"
     lines = text.split(newline)
@@ -1656,7 +1772,7 @@ def set_book_key(path: Path, key: str, value: str | list[str] | None) -> None:
     at = next((i for i in range(start + 1, end) if re.match(rf"^{re.escape(key)}[ \t]*=", lines[i])), None)
     line = None if value is None else f"{key} = {json.dumps(value)}"
     if at is not None:
-        lines[at:at + 1] = [] if line is None else [line]
+        lines[at:value_end(lines, at) + 1] = [] if line is None else [line]
     elif line is not None:
         lines.insert(start + 1, line)
     path.write_bytes(newline.join(lines).encode("utf-8"))
@@ -1881,17 +1997,34 @@ def upgrade(target: Path, config: dict, manifest: dict, template_root: Path, app
             code, text = run(["git", "rm", "-q", "--", *retired], target, 120)
             if code != 0:
                 out.append(f"{WRONG} git rm the retired template files: {(text.splitlines() or [''])[-1][:160]}")
-        # What the Book wrote, for check-book's drift check: the files it owns as this version renders them.
-        write_lock(target, new_files)
-        run(["git", "add", "--", book_config.LOCK], target, 60)
         config_path = target / CONFIG_RELATIVE
-        if unmerged:
+        if installed and not known:
+            # The installed version could not be rebuilt, so the files that differ were kept (UNKNOWN): the version
+            # and the lock stay, or the next run would take those old files for the project's own changes (Book D136).
+            out += ["", f"Updated {len(written)} (left unstaged: review them with `git diff`, then stage them), created {len(created)} (staged); {CONFIG_RELATIVE} book_version "
+                    f"stays {installed} and the lock is not written: the installed version could not be rebuilt. Run "
+                    f"again from a git clone of the template that holds tag v{installed} (a copy or an archive has "
+                    "no tags). Commit the updated and the created files together."]
+        elif not installed:
+            # No installed version, so nothing was compared: stamping the new one would take every kept (UNKNOWN)
+            # file for the project's own change on the next run (Book D157).
+            out += ["", f"Updated {len(written)} (left unstaged: review them with `git diff`, then stage them), created {len(created)} (staged); {CONFIG_RELATIVE} has no "
+                    "book_version, so none is written and the lock is not written: a person must set book_version "
+                    f"in {CONFIG_RELATIVE} to the template version this Book was installed from, then run --apply "
+                    "again. Commit the updated and the created files together."]
+        else:
+            # What the Book wrote, for check-book's drift check: the files it owns as this version renders them.
+            write_lock(target, new_files)
+            run(["git", "add", "--", book_config.LOCK], target, 60)
+        if not known:
+            pass
+        elif unmerged:
             # The installed version stays the record (a Book from before the stamp gets it written now, as its
             # copied manifest was just updated), so the template's change is still there to merge.
             stamp_version(config_path, installed)
             set_book_key(config_path, PENDING_FOR, new_version)
             set_book_key(config_path, PENDING_MERGE, unmerged)
-            out += ["", f"Updated {len(written)}, created {len(created)} (staged); {CONFIG_RELATIVE} book_version "
+            out += ["", f"Updated {len(written)} (left unstaged: review them with `git diff`, then stage them), created {len(created)} (staged); {CONFIG_RELATIVE} book_version "
                     f"stays {installed}: {len(unmerged)} file(s) to merge by hand are listed in [book] "
                     f"{PENDING_MERGE}. Merge each, take it off the list (leave [book] {PENDING_FOR} as it is: "
                     "without it the next run lists them all again), then run --apply again. Review `git diff` "
@@ -1900,8 +2033,8 @@ def upgrade(target: Path, config: dict, manifest: dict, template_root: Path, app
             stamp_version(config_path, new_version)
             set_book_key(config_path, PENDING_MERGE, None)
             set_book_key(config_path, PENDING_FOR, None)
-            out += ["", f"Updated {len(written)}, created {len(created)} (staged); {CONFIG_RELATIVE} book_version "
-                    f"{installed or 'unknown'} -> {new_version}. Review `git diff` and commit."]
+            out += ["", f"Updated {len(written)} (left unstaged: review them with `git diff`, then stage them), created {len(created)} (staged); {CONFIG_RELATIVE} book_version "
+                    f"{installed or 'unknown'} -> {new_version}. Commit the updated and the created files together."]
             # A file settled by hand as other than the Book's copy (merged with the project's own text, or kept
             # removed) is drift from the lock just written: said here, not first by check-book in CI.
             accepted = {str(e.get("file")) for e in (config.get("book") or {}).get("drift_accepted") or []
@@ -2351,7 +2484,12 @@ def executable_in_template(template_root: Path, manifest: dict, params: dict, pa
     pairs = substitutions(manifest, params)
     code, modes = run(["git", "ls-files", "-s"], template_root, 120)
     if code != 0:
-        return set()
+        # A copy of the template that is no git checkout keeps no modes: the hooks and the shell scripts are the
+        # files git must run, so they are executable (a copy left the hooks 100644 and the first commit failed,
+        # Book D137).
+        return {target_path(rel, source, template_root, manifest, pairs)
+                for rel, source in template_sources(template_root, manifest, packs)
+                if rel.startswith(".githooks/") or rel.endswith(".sh")}
     executable = {entry.split("\t", 1)[1] for entry in modes.splitlines()
                   if entry.startswith("100755 ") and "\t" in entry}
     return {target_path(rel, source, template_root, manifest, pairs)
@@ -2372,17 +2510,28 @@ def add_parser(sub, prog: str = "book") -> None:
     book.add_argument("--target", default="", help="the repository; default: this one")
     book.add_argument("--params", default="", help="init: the parameter file (default <target>/book.toml)")
     book.add_argument("--no-verify", action="store_true", help="init: stop after creating; do not run verify")
-    book.add_argument("--no-self-tests", action="store_true", help="verify: skip the self-test suites (reported, never passed)")
+    book.add_argument("--self-tests", action="store_true", help="verify: also run the self-test suites (the local CI "
+                      "runs them; without this flag they are N/A)")
+    book.add_argument("--no-self-tests", action="store_true", help="verify: skip the self-test suites (the default)")
     book.add_argument("--apply", action="store_true",
                       help="upgrade: update the files the project has not changed, and bump book_version")
     book.add_argument("--diffs", default="", help="upgrade: the file for the BEHIND and NEW diffs, which --apply "
                       "takes without a decision (default: one in the system's temporary folder, named in the report)")
 
 
-def main(root: Path, config_raw: dict, args, private: dict | None = None, run: Runner = real_runner) -> tuple[str, bool]:
+def main(root: Path, config_raw: dict, args, private: dict | None = None, run: Runner = real_runner,
+         private_for: Callable[[Path], dict | None] | None = None) -> tuple[str, bool]:
+    """`private_for(target)`: another repository's private-settings presence, read as its own run reads it
+    (names and set / not set only). Without it, N18 there could not check."""
     target = Path(args.target).resolve() if args.target else root
     manifest = load_manifest()
     same = target.resolve() == root.resolve()
+
+    def theirs() -> dict | None:
+        if same:
+            return private
+        return private_for(target) if private_for else None
+
     if args.step == "upgrade":
         diffs = Path(args.diffs).resolve() if getattr(args, "diffs", "") else None
         return upgrade(target, load_target_config(target), manifest, HERE.parents[1], args.apply, run, diffs)
@@ -2395,12 +2544,13 @@ def main(root: Path, config_raw: dict, args, private: dict | None = None, run: R
         text, ok = init(target, params, manifest, HERE.parents[1], run)
         if args.no_verify:
             return text, ok
-        ctx = Context(target, load_target_config(target), manifest, run, private if same else None,
-                      self_tests=not args.no_self_tests)
+        # After init: its factory.toml says where that repository's private settings live.
+        ctx = Context(target, load_target_config(target), manifest, run, theirs(),
+                      self_tests=getattr(args, "self_tests", False) and not args.no_self_tests)
         report, ready = verify(ctx)
         return f"{text}\n\n{report}", ok and ready
     ctx = Context(target, config_raw if same else load_target_config(target), manifest, run,
-                  private if same else None, self_tests=not args.no_self_tests)
+                  theirs(), self_tests=getattr(args, "self_tests", False) and not args.no_self_tests)
     return verify(ctx)
 
 

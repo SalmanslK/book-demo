@@ -578,6 +578,13 @@ class PrivateDataTests(RepoTestCase):
                 "+ from work\n")
         self.assertEqual(list(private_data.added_lines(diff)), [("abc", "f.txt", 2, "evil")])
 
+    def test_an_added_line_holding_a_form_feed_is_one_line(self):
+        # Book D160: splitlines() cut it at the form feed, so the text after it was never scanned.
+        diff = ("diff --git a/f.txt b/f.txt\r\n--- a/f.txt\r\n+++ b/f.txt\r\n@@ -0,0 +1,2 @@\r\n"
+                "+page one\x0cpage two\r\n+next\r\n")
+        self.assertEqual(list(private_data.added_lines(diff)),
+                         [(None, "f.txt", 1, "page one\x0cpage two"), (None, "f.txt", 2, "next")])
+
     # -- the archive and the client's documents: credentials only
 
     def test_a_credential_in_the_archive_or_requirements_is_found_but_a_home_path_is_not(self):
@@ -796,7 +803,8 @@ class HooksWithoutPythonTests(RepoTestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         calls = [call.replace("\\", "/") for call in self.py_calls()]
         self.assertEqual(calls[0], "-3 -c pass")
-        self.assertTrue(any(call.startswith("-3 ") and call.endswith("/devtools/checks/check-private-data.py --staged")
+        self.assertTrue(any(call.startswith("-3 ") and "/devtools/checks/run-checks.py " in call
+                            and "-- check-private-data.py --staged --" in call
                             for call in calls), calls)
         # The AI files a commit changes are named, however they were written.
         self.assertTrue(any(call.startswith("-3 ") and call.endswith("/devtools/book.py ai-files --staged")
@@ -855,6 +863,63 @@ class HooksWithoutPythonTests(RepoTestCase):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("no working Python", done.stderr)
         self.assertIn("tried python3, python and py -3", done.stderr)
+
+
+class RuleTextInATableTests(unittest.TestCase):
+    """A marker in a table cell names the cell's own sentence, never the row's other cells (Book D142)."""
+
+    def test_a_marker_in_a_table_cell_starts_at_its_cell(self):
+        source = ("| Path | Contains |\n|---|---|\n| `database-scripts/` | Hand-written SQL only, never schema "
+                  "*[enforced: x]* |\n")
+        text = check_rules.rule_text(source, source.index("*[enforced"))
+        self.assertTrue(text.startswith("Hand-written SQL only"), text)
+        self.assertNotIn("|", text)
+
+
+class RunChecksTests(unittest.TestCase):
+    """run-checks.py: the pre-commit hook's checks in one Python process, in order, stopping at the first failure."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+        shutil.copy(HERE / "run-checks.py", self.folder / "run-checks.py")
+        log = (self.folder / "log.txt").as_posix()
+        for name, code in (("ok-a.py", 0), ("ok-b.py", "None"), ("fails.py", 3), ("says.py", '"a reason"')):
+            (self.folder / name).write_text(
+                "import sys\n"
+                f"open({log!r}, 'a').write(__name__ + ' {name} ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+                f"raise SystemExit({code})\n", encoding="utf-8")
+
+    def run_checks(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(self.folder / "run-checks.py"), *args], capture_output=True,
+                              text=True, encoding="utf-8")
+
+    def log(self) -> list[str]:
+        path = self.folder / "log.txt"
+        return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+    def test_each_check_runs_as_main_with_its_own_arguments(self):
+        done = self.run_checks("ok-a.py", "--staged", "--", "ok-b.py", "--check")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.log(), ["__main__ ok-a.py --staged", "__main__ ok-b.py --check"])
+
+    def test_the_first_failure_stops_the_run_with_its_status(self):
+        done = self.run_checks("ok-a.py", "--", "fails.py", "--", "ok-b.py")
+        self.assertEqual(done.returncode, 3)
+        self.assertEqual(self.log(), ["__main__ ok-a.py ", "__main__ fails.py "])
+
+    def test_a_message_exit_fails_and_is_said(self):
+        done = self.run_checks("says.py")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("a reason", done.stderr)
+
+    def test_a_check_that_is_not_beside_it_is_refused(self):
+        for name in ("missing.py", "../run-checks.py"):
+            with self.subTest(name):
+                self.assertEqual(self.run_checks(name).returncode, 2)
+
+    def test_nothing_named_is_a_usage_error(self):
+        self.assertEqual(self.run_checks().returncode, 2)
 
 
 # ---------------------------------------------------------------- check-appsettings-secrets
@@ -1547,6 +1612,13 @@ class RulesJudgeTests(RepoTestCase):
 
     def test_a_deleted_script_is_broken(self):
         self.assertIn("check-gone.py is gone", self.judge(": `check-gone.py`, CI")[2])
+
+    def test_the_templates_copy_of_a_deleted_script_does_not_keep_it(self):
+        # Book D158: `devtools/*/` once reached devtools/factory/book-template/packs/..., a copy nothing runs.
+        self.repo.write("devtools/factory/book-template/packs/dotnet/devtools/checks/check-dotnet.py", "")
+        self.assertIn("check-dotnet.py is gone", self.judge(": `check-dotnet.py`, CI")[2])
+        self.repo.write("devtools/checks/check-dotnet.py", "")
+        self.assertNotIn("check-dotnet.py is gone", self.judge(": `check-dotnet.py`, CI")[2])
 
     def test_a_script_run_only_in_a_comment_is_broken(self):
         pipelines = "steps:\n  - script:\n      # - python3 devtools/checks/check-x.py\n"
@@ -2401,7 +2473,9 @@ class TaskEvidenceTests(RepoTestCase):
             repo.write(f"src/{pr}.txt", pr)
             repo.commit(f"Change for {branch}")
             repo.git("checkout", "-q", "main")
-            repo.git("merge", "-q", "--no-ff", "-m", f"Merged in {branch} (pull request #{pr})", branch)
+            subject = (f"Merged in {branch} (pull request #{pr})" if pr == "1"
+                       else f"Merge pull request #{pr} from someone/{branch}")
+            repo.git("merge", "-q", "--no-ff", "-m", subject, branch)
         repo.write("docs/plans/widgets.md", PLAN.format(rows="\n".join([
             "| 1 | Build it | 3.1 | BE | Built | — | #12 | 2026-09-01 |",
             "| 2 | Wire it | 3.2 | FE | Built | — | #1 | 2026-09-01 |"])))
@@ -2631,6 +2705,17 @@ class SelfTestRunnerTests(unittest.TestCase):
         code, output = self.run_runner({"test_a.py": skipping})
         self.assertEqual(code, 1, output)
         self.assertIn("skipped=1", output)
+
+
+class LocalCiCarryTests(unittest.TestCase):
+    def test_a_carried_tier_copies_only_the_build_and_test_counts(self):
+        # Book D159: a stale "Self-tests <folder>:" or "AI files:" line was copied beside this run's own.
+        script = (HERE / "ci-local.sh").read_text(encoding="utf-8")
+        pattern = re.search(r"grep -vE '([^']+)' \"\$counts\"", script).group(1)
+        earlier = ["Tier: full (all)", "Repository checks: passed", "AI files: none changed",
+                   "Self-tests devtools/checks: Ran 9 tests", "Build: passed", "Unit tests: 12 passed"]
+        self.assertEqual([line for line in earlier if not re.search(pattern, line)],
+                         ["Build: passed", "Unit tests: 12 passed"])
 
 
 # ---------------------------------------------------------------- check-test-setup.py

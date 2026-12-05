@@ -126,6 +126,95 @@ def working_directory(path: Path):
 heading_guard = load("heading_guard", HEADING_GUARD)
 
 
+class CloseDefectTests(unittest.TestCase):
+    """close_defect.py moves an open row into the archive's own columns and adds the Fixed line in id order."""
+
+    LEDGER = ("# Defects\n\n## Open\n\n| Id | Sev | Status | Type | Source | Defect | Where | Note |\n"
+              "|---|---|---|---|---|---|---|---|\n"
+              "| D7 | 🟡 | Open | bug | qa: T-1 | The total is wrong | `src/a.py` | found 2026-12-01 |\n\n"
+              "## Fixed\n\n- **D3** — an old one. Fixed in v1.\n- **D9** — a later one. Fixed in v2.\n")
+    ARCHIVE = ("# Closed\n\n## Fixed\n\n| Id | Sev | Status | Defect | Where | Found by | Note |\n"
+               "|---|---|---|---|---|---|---|\n| D3 | 🔵 | Fixed | Old | `x` | dev | Fixed in v1. |\n")
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        (self.root / "docs/archive").mkdir(parents=True)
+        (self.root / "docs/defects.md").write_text(self.LEDGER, encoding="utf-8")
+        (self.root / "docs/archive/defects-closed.md").write_text(self.ARCHIVE, encoding="utf-8")
+
+    def close(self, *extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(HERE / "close_defect.py"), "D7", "--fixed-in", "fix/D7-total",
+                               "--summary", "the total was wrong", "--root", str(self.root), *extra],
+                              capture_output=True, text=True, encoding="utf-8",
+                              env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+
+    def test_without_apply_nothing_is_written(self):
+        done = self.close()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("| D7 | 🟡 | Fixed | The total is wrong | `src/a.py` | qa: T-1 |", done.stdout)
+        self.assertEqual((self.root / "docs/defects.md").read_text(encoding="utf-8"), self.LEDGER)
+
+    def test_apply_moves_the_row_and_adds_the_line_in_id_order(self):
+        self.assertEqual(self.close("--apply").returncode, 0)
+        ledger = (self.root / "docs/defects.md").read_text(encoding="utf-8")
+        archive = (self.root / "docs/archive/defects-closed.md").read_text(encoding="utf-8")
+        self.assertNotIn("| D7 |", ledger)
+        self.assertIn("*None open*", ledger)
+        self.assertLess(ledger.index("**D3**"), ledger.index("**D7**"))
+        self.assertLess(ledger.index("**D7**"), ledger.index("**D9**"))
+        self.assertIn("found 2026-12-01. Fixed in fix/D7-total. |", archive)
+
+    def test_an_id_that_is_not_open_is_refused(self):
+        done = subprocess.run([sys.executable, str(HERE / "close_defect.py"), "D3", "--fixed-in", "x", "--summary", "y",
+                               "--root", str(self.root)], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(done.returncode, 1)
+
+    def test_a_bold_id_and_an_escaped_pipe_keep_the_columns(self):
+        # Book D150: `\|` split a cell, and a bolded id was "not an open row".
+        ledger = self.LEDGER.replace("| D7 |", "| **D7** |").replace("The total is wrong", r"The total a \| b is wrong")
+        (self.root / "docs/defects.md").write_text(ledger, encoding="utf-8")
+        done = self.close("--apply")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        archive = (self.root / "docs/archive/defects-closed.md").read_text(encoding="utf-8")
+        self.assertIn(r"| Fixed | The total a \| b is wrong | `src/a.py` | qa: T-1 |", archive)
+
+    def test_a_pipe_inside_backticks_is_refused_not_shifted(self):
+        # Book D161: the table splits on it when it renders, so the archived row's columns would move.
+        ledger = self.LEDGER.replace("`src/a.py`", "`a | b`")
+        (self.root / "docs/defects.md").write_text(ledger, encoding="utf-8")
+        done = self.close("--apply")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("inside backticks", done.stderr)
+        self.assertEqual((self.root / "docs/archive/defects-closed.md").read_text(encoding="utf-8"), self.ARCHIVE)
+
+    def test_a_rerun_after_the_archive_was_written_adds_no_second_row(self):
+        # Book D161: a run stopped between the two files left the row in both; the next one archived it again.
+        archive = self.ARCHIVE + "| D7 | 🟡 | Fixed | The total is wrong | `src/a.py` | qa: T-1 | Fixed in x. |\n"
+        (self.root / "docs/archive/defects-closed.md").write_text(archive, encoding="utf-8")
+        done = self.close("--apply")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("already in the archive", done.stdout)
+        written = (self.root / "docs/archive/defects-closed.md").read_text(encoding="utf-8")
+        self.assertEqual(written.count("| D7 |"), 1)
+        self.assertNotIn("| D7 |", (self.root / "docs/defects.md").read_text(encoding="utf-8"))
+
+    def test_each_file_keeps_its_own_line_endings(self):
+        (self.root / "docs/defects.md").write_bytes(self.LEDGER.replace("\n", "\r\n").encode("utf-8"))
+        (self.root / "docs/archive/defects-closed.md").write_bytes(self.ARCHIVE.encode("utf-8"))
+        self.assertEqual(self.close("--apply").returncode, 0)
+        self.assertNotIn(b"\r\n", (self.root / "docs/archive/defects-closed.md").read_bytes())
+        ledger = (self.root / "docs/defects.md").read_bytes()
+        self.assertEqual(ledger.count(b"\n"), ledger.count(b"\r\n"))
+
+    def test_a_ledger_with_no_table_is_refused_with_a_message(self):
+        (self.root / "docs/archive/defects-closed.md").write_text("# Closed\n\n## Fixed\n\nNone yet.\n",
+                                                                   encoding="utf-8")
+        done = self.close()
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("has no `| Id |` table", done.stderr)
+
+
 class HeadingGuardClaimsTests(unittest.TestCase):
     """book:trim's Phase 5 relies on --claims for passages whose claims did not change."""
 
@@ -172,7 +261,7 @@ class HeadingGuardGitTests(unittest.TestCase):
 
     def run_guard(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, str(HEADING_GUARD), *args], cwd=cwd or self.root, capture_output=True,
-                              text=True, encoding="utf-8")
+                              text=True, encoding="utf-8", env=NO_BYTECODE)
 
     def test_a_ref_it_cannot_read_is_no_pass(self):
         done = self.run_guard("--since", "origin/never-fetched")
@@ -277,6 +366,17 @@ class DrivePublisherTests(unittest.TestCase):
         done = self.powershell("ConvertTo-BrowseUrl -Origin 'C:/repos/project'")
         self.assertNotEqual(done.returncode, 0, "a local path is no web address: the publish stops")
 
+    def test_a_title_with_a_slash_is_named_as_rclone_names_it(self):
+        # A '/' in a guide's title made rclone read a folder; it lists such a Doc with U+FF0F instead.
+        # Compared as code points: the console's code page would print U+FF0F back as '/'.
+        def named(call: str) -> str:
+            done = self.powershell(f"(({call}).ToCharArray() | ForEach-Object {{ [int]$_ }}) -join ' '")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return "".join(chr(int(n)) for n in done.stdout.split())
+        self.assertEqual(named("ConvertTo-RcloneName -Title 'Roles / Permissions'"), "Roles ／ Permissions")
+        self.assertEqual(named("ConvertTo-StageFileName -Name 'Q&A: why? <a|b>'"),
+                         "Q&A： why？ ＜a｜b＞")
+
     def test_the_fingerprint_follows_the_text(self):
         done = self.powershell("(Get-TextFingerprint -Text 'a') + ' ' + (Get-TextFingerprint -Text 'a') + ' ' + "
                                "(Get-TextFingerprint -Text 'b')")
@@ -296,9 +396,13 @@ DEFECTS = ("# Defects\n\n## Open\n\n| Id | Sev | Status | Defect |\n|---|---|---
 CLOSED = "# Closed defects\n\n## Fixed\n\n| Id | Sev | Defect |\n|---|---|---|\n| D7 | 🔵 | Old one |\n"
 
 
+# A script run here writes no __pycache__: in a test's temporary folder one raced its cleanup (Book D120).
+NO_BYTECODE = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+
+
 def id_status(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, str(ID_STATUS), *args], capture_output=True, text=True,
-                          encoding="utf-8", cwd=cwd)
+                          encoding="utf-8", cwd=cwd, env=NO_BYTECODE)
 
 
 class IdStatusTests(unittest.TestCase):
@@ -463,6 +567,26 @@ class NextIdTests(RepoTestCase):
             code, out = run_main(self.next_id.main, [])
         self.assertEqual(2, code, out)
         self.assertIn("could not check", out)
+
+
+class NoBytecodeTests(unittest.TestCase):
+    """Book 1.7.6: a script the tests run imported a module from the test's temporary folder, Python wrote a
+    __pycache__ there, and the folder's cleanup raced a scanner holding it (WinError 145, "not empty")."""
+
+    def test_a_script_run_by_the_tests_leaves_no_bytecode_behind(self):
+        folder = Path(tempfile.mkdtemp(prefix="skills-nobytecode-"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        docs = folder / "docs"
+        (docs / "archive").mkdir(parents=True)
+        checks = folder / "devtools" / "checks"
+        checks.mkdir(parents=True)
+        shutil.copy(LEDGER_IDS, checks / "ledger_ids.py")
+        (docs / "open-questions.md").write_text(QUESTIONS, encoding="utf-8")
+        (docs / "defects.md").write_text(DEFECTS, encoding="utf-8")
+        (docs / "archive" / "defects-closed.md").write_text(CLOSED, encoding="utf-8")
+        done = id_status(str(folder))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(sorted(str(p.relative_to(folder)) for p in folder.rglob("__pycache__")), [])
 
 
 if __name__ == "__main__":
