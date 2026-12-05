@@ -9,7 +9,7 @@
 
 # The Book template version this repository's template-owned files came from. `book upgrade`
 # compares against it and bumps it; never edit it by hand.
-book_version = "1.7.4"
+book_version = "1.7.19"
 base_ref = "origin/dev"
 protected_branches = ["dev", "main"]
 # Each person's private settings file — outside every repository, never read by a session.
@@ -26,6 +26,9 @@ env_prefix = "LIBRARY_"
 # The stack and packs `book init` installed: verify, upgrade, the pack checks and the defaults layers read them.
 stack = "pytest"
 packs = []
+drift_accepted = [
+    { file = "devtools/factory/test_book.py", reason = "Book 1.7.19 runs its D162 release-script test in a project, which has no devtools/release.py; removed here like the class's other two tests, until the Book's next release does the same" },
+]
 
 [guard]
 applied = ["src/Library.Persistence/Migrations/*.cs"]

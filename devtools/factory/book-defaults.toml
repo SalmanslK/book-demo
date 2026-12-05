@@ -53,7 +53,11 @@ never_by_hand_reason = "is written by a tool, never by hand."
 # Writes a person confirms: the files that steer the AI - the same paths as [ai_files].
 ask = ["CLAUDE.md", "**/CLAUDE.md", "AGENTS.md", "AI-DEVELOPMENT-GUIDE.md",
        ".claude/**", ".cursor/**", ".githooks/**", "bitbucket-pipelines.yml",
-       "devtools/factory/**", "devtools/checks/**"]
+       "devtools/factory/**", "devtools/checks/**",
+       # What a later session runs or connects to without asking: the MCP servers and git's own hooks.
+       ".mcp.json", ".git/hooks/**",
+       # The guard's own record of what it refused (Book D140).
+       ".factory/**", ".github/**"]
 ask_except = []
 # Words that are never DEV or QA: a deploy or a command naming one is refused as well.
 non_dev_targets = ["uat", "prod", "production", "preprod", "staging"]
@@ -90,6 +94,9 @@ fsd_link_label = "FSD"
 # N14) - for example "requirements/permissions-matrix".
 snapshot_dirs = []
 out_of_scope = []
+# The weekday of the weekly capture (requirements/read-me.txt, Cadence): a live source that moves before it
+# is recorded as a delta (`book requirements delta`), and captured as the next V<n> on this day or after.
+capture_day = "friday"
 
 # `book requirements status`: the folder under requirements/ that holds each LINKS line's snapshots.
 [requirements.sources.folders]
@@ -119,6 +126,7 @@ paths = [
   "CLAUDE.md", "**/CLAUDE.md", "AGENTS.md", "AI-DEVELOPMENT-GUIDE.md",
   ".claude/**", ".cursor/**", ".githooks/**", "bitbucket-pipelines.yml",
   "devtools/factory/**", "devtools/checks/**",
+  ".mcp.json", ".git/hooks/**", ".factory/**", ".github/**",
 ]
 except = []
 

@@ -23,6 +23,7 @@ check.
 """
 from __future__ import annotations
 
+import fnmatch
 import re
 import subprocess
 import sys
@@ -46,7 +47,7 @@ BOOK_RULES = ".claude/book/"
 def instructions(root: Path = ROOT) -> list[str]:
     """Every tracked CLAUDE.md and the Book's rules files they import (.claude/book/), root first; the
     template's packs and core are not live rules."""
-    found = [rel for rel in git_lines(root, "ls-files")
+    found = [rel for rel in index(root)
              if (rel == "CLAUDE.md" or rel.endswith("/CLAUDE.md") or (rel.startswith(BOOK_RULES) and rel.endswith(".md")))
              and not rel.startswith(TEMPLATE)]
     return sorted(found, key=lambda rel: (rel != "CLAUDE.md", rel))
@@ -118,13 +119,47 @@ def git_lines(root: Path, *args: str) -> list[str]:
     return done.stdout.splitlines()
 
 
+_INDEX: dict[tuple[str, int, int], dict[str, str]] = {}
+_INDEX_FILE: dict[str, Path] = {}
+
+
+def index_file(root: Path) -> Path:
+    """git's index file for `root`, asked of git once per root (a worktree's or GIT_INDEX_FILE's included)."""
+    if str(root) not in _INDEX_FILE:
+        marker = Path(git_lines(root, "rev-parse", "--git-path", "index")[0])
+        _INDEX_FILE[str(root)] = marker if marker.is_absolute() else Path(root) / marker
+    return _INDEX_FILE[str(root)]
+
+
+def index(root: Path = ROOT) -> dict[str, str]:
+    """Every tracked path and its mode, from one `git ls-files -s`: the check asks about dozens of paths, and on
+    Windows each git start cost more than the rest of the check. Read again whenever git's index file changes."""
+    marker = index_file(root)
+    try:
+        stat = marker.stat()
+        key = (str(root), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        key = (str(root), 0, 0)
+    if key not in _INDEX:
+        entries = {}
+        for line in git_lines(root, "ls-files", "-s"):
+            meta, _, rel = line.partition("\t")
+            entries[rel] = meta.split(" ", 1)[0]
+        _INDEX[key] = entries
+    return _INDEX[key]
+
+
 def tracked(pattern: str, root: Path = ROOT) -> list[str]:
-    return git_lines(root, "ls-files", pattern)
+    """The tracked paths a git pathspec names: a glob (`*` crosses `/`, as git's does), or a path and what is under it."""
+    paths = index(root)
+    if any(char in pattern for char in "*?["):
+        return sorted(rel for rel in paths if fnmatch.fnmatchcase(rel, pattern))
+    return sorted(rel for rel in paths if rel == pattern or rel.startswith(pattern.rstrip("/") + "/"))
 
 
 def executable(rel: str, root: Path = ROOT) -> bool:
     """Committed with the executable bit: off Windows, git runs a hook only then."""
-    return any(line.startswith("100755 ") for line in git_lines(root, "ls-files", "-s", "--", rel))
+    return index(root).get(rel) == "100755"
 
 
 def live(text: str) -> str:
@@ -151,6 +186,11 @@ def rule_text(source: str, at: int) -> str:
     # after a fenced command took the item's heading and the command as its text.
     for boundary in re.finditer(r"\n\s*(?:\d+\.\s|```[^\n]*\n)", source[:at]):
         start = max(start, boundary.end() - 1)
+    # A marker in a table row starts at its own cell: from the line before, the row's other cells came along as
+    # "| | | path |" (the database-scripts row).
+    line_start = source.rfind("\n", 0, at) + 1
+    if source[line_start:at].lstrip().startswith("|"):
+        start = max(start, source.rfind("|", line_start, at))
     sentence = re.sub(r"\.?\s*Both$", "", plain(source[start + 1:at]).lstrip("- ").strip())
     if len(sentence) < 15:
         # "… Both *[enforced]*" covers the bullet's rules: name the bullet by its opening words.
@@ -199,7 +239,10 @@ def judge(marker: str, classes: set[str], pipelines: str, precommit: str,
             if file in OPTIONAL_CHECKS and f"devtools/checks/{file}" in declined_checks(root):
                 ran.append("declined")  # the project declined the file: the rule holds where the project keeps it
                 continue
-            if not tracked(f"devtools/*/{file}", root) and not tracked(f"devtools/{file}", root):
+            # One folder deep only: `*` crosses `/`, and the template's copy (devtools/factory/book-template/...)
+            # is no check that runs (Book D158).
+            if (not [rel for rel in tracked(f"devtools/*/{file}", root) if rel.count("/") == 2]
+                    and not tracked(f"devtools/{file}", root)):
                 problems.append(f"{file} is gone")
                 continue
             for where, text in (("CI", pipelines), ("pre-commit", precommit)):
