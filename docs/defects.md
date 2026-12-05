@@ -13,6 +13,9 @@ Ids are `D<n>`, never reused; how to take one is [the Book's rules for documents
 
 ## Open
 
+**Sev**, in plain words: 🔴 critical, fix before anything else (security, data lost or wrong, a main flow
+broken) · 🟠 high, fix before the next release · 🟡 medium, has a workaround · 🔵 low, minor.
+
 | Id | Sev | Status | Type | Source | Defect | Where | Note |
 |---|---|---|---|---|---|---|---|
 | D1 | Medium | Open | bug | developer: loans #3 | Returning a book that is not on loan crashes with `StopIteration` instead of a clear refusal | `src/library/loans.py`, `give_back` | The FSD gives no message; the fix needs one ([Q2](open-questions.md#q2--what-does-returning-a-book-that-is-not-on-loan-say)) · *found 2026-11-28* |
