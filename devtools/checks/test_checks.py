@@ -2580,6 +2580,22 @@ class TaskRowsKeptTests(RepoTestCase):
         self.assertEqual(code, 0)
         self.assertIn(f"could not compare the task tables with {task_rollup.BASE}", out)
 
+    def test_a_promotion_compares_with_its_destination(self):
+        # A promotion PR (qa into uat): dev holds a row qa has not reached, so only the destination is the base (Book D176).
+        project = self.repo.root / "docs" / "project.md"
+        project.write_text(PROJECT, encoding="utf-8")
+        self.repo.write("docs/plans/widgets.md", PLAN.format(rows="\n".join([BUILT, OPEN])))
+        self.repo.commit("The promoted branch, before dev's third row")
+        self.repo.git("update-ref", "refs/remotes/origin/uat", "HEAD")
+        run_main(task_rollup.main, [], self.plans, project)
+        code, out = run_main(task_rollup.main, ["--check"], self.plans, project)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"task 3 is on {task_rollup.BASE} and gone here", out)
+        code, out = run_main(task_rollup.main, ["--check", "--base", "origin/uat"], self.plans, project)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("gone here", out)
+        self.assertEqual(run_main(task_rollup.main, ["--check", "--base"], self.plans, project)[0], 2)
+
 
 # ---------------------------------------------------------------- check-pipeline
 
@@ -2725,6 +2741,28 @@ class LocalCiCarryTests(unittest.TestCase):
                    "Self-tests devtools/checks: Ran 9 tests", "Build: passed", "Unit tests: 12 passed"]
         self.assertEqual([line for line in earlier if not re.search(pattern, line)],
                          ["Build: passed", "Unit tests: 12 passed"])
+
+    def test_a_named_base_reaches_the_task_rows_check(self):
+        # Book D176: a promotion PR names its destination, which the task-rows check compares with.
+        script = (HERE / "ci-local.sh").read_text(encoding="utf-8")
+        self.assertIn('gen-task-rollup.py --check --base "$base"', script)
+        self.assertIn('ai-files --list --base "$base"', script)
+        # The named base replaces base_ref; the tier reads what differs from it; no tier is carried from a run
+        # that may have compared with another base.
+        self.assertRegex(script, r'if \[ -n "\$given_base" \]; then\s+base="\$given_base"')
+        self.assertIn('fork="$(git merge-base "$base" HEAD)"', script)
+        self.assertRegex(script, r'diff --name-only "\$fork"\)"')
+        self.assertIn('impact --ci "$@"', script)
+        self.assertRegex(script, r'if \[ -z "\$full" \] && \[ "\$previous_base" = "\$base" \] && \[ "\$previous_state" = PASS \]')
+        self.assertIn('echo "PASS $commit $when $tier $base" > "$marker"', script)
+        self.assertIn('ls-files --others --exclude-standard', script)
+        sh = find_sh()
+        self.assertIsNotNone(sh, "no POSIX sh: on Windows, Git for Windows provides it")
+        for arguments in (["--base"], ["--bogus"]):
+            with self.subTest(arguments=arguments):
+                done = subprocess.run([sh, str(HERE / "ci-local.sh"), *arguments], capture_output=True, text=True)
+                self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                self.assertIn("--base origin/<the PR's destination branch>", done.stdout)
 
 
 def project_declines(rel: str) -> bool:
