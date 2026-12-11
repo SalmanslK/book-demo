@@ -96,6 +96,7 @@ request. `book pr open` refuses a commit without its PASS.
 | `impact` / `review-scope` | What a change reaches (modules, tests, docs, risk tier); which review checklist parts it needs |
 | `reviewed READY` | Records `/book:self-review`'s verdict for the commit, inside `.git` |
 | `pr open` / `pr-check` / `pr whoami` | The Git host (Bitbucket): open a pull request in the person's name, read back its description |
+| `plan-check [--base origin/<branch>]` | A branch that changes code (`[plans] code_paths`) is tied to a plan: it changes one, names it in a commit, or carries a Jira key a plan lists; `fix/`, `chore/` and the other `exempt_branches` need none, nor a promotion (Book D180). The local CI runs it and `pr open` refuses a branch it fails |
 | `ai-files` | A pull request that changes the files that steer the AI was made or approved by an owner |
 | `protection --check` | The live branch restrictions against `[protection]` |
 | `jira <key>` | One issue, read only |
@@ -127,7 +128,9 @@ Without a Bitbucket remote the host commands report `N/A`, never `OK`.
 `guard.py` is a Claude Code `PreToolUse` hook (`.claude/settings.json`). It reads every file read, file
 write and shell command, and refuses what `[guard]` in `factory.toml` says never to do: a change to a
 read-only or generated file, a push or commit to a protected branch, a deleted branch, a skipped hook,
-a secret or personal path in written content, reading a private settings file or a credential store. It
+a secret or personal path in written content, reading a private settings file or a credential store, a
+search that would print `docs/archive/` into the session without naming it (the Grep tool's content
+output, `grep -r`, `rg`, `ag`, `ack`; `[guard] archive_search`). It
 asks before a write to the files that steer the AI. `guard-config.json` holds its mode (`enforce`).
 A refusal that is wrong is a guard bug: report it, never route around it. The session's hook runs it
 through `run_guard.py`, which keeps its compiled form between calls.
@@ -137,6 +140,10 @@ then runs (`python fix.py`, `./x.sh`) does what is inside it, which the guard ne
 the command line asks a person (`node -e`, `perl -e`), except `python -c`, which runs unless it writes a
 file or matches a known credential read: code that builds a name at run time (`'JIRA_'+'TOKEN'`) is not caught. Server-side branch protection and the pull
 request's review stay the real backstop: the guard is a first line, not the last.
+
+**The session's status.** `session_status.py` is a `SessionStart` hook: it adds `docs/project.md`'s generated
+Task progress and Open tasks, links stripped, to every session, cut at `[book] session_status_chars`
+characters (0 turns it off). It never blocks a session; what it cannot read it leaves out.
 
 ## `factory/book-template/` — the template and the packs
 
