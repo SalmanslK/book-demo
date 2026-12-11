@@ -28,6 +28,9 @@ our_role = "BE"
 recommendation_heading = "**Recommendation:**"
 # A live document over this many lines is named, as a warning (check-book.py).
 size_warning = 1500
+# The most characters of project.md's generated status (Task progress, Open tasks) the SessionStart hook adds to
+# every session (hooks/session_status.py, Book D179); 0 turns it off.
+session_status_chars = 6000
 # The day a Book took the defects' Type and Source columns (check-book.py): an open row found on or after it
 # with no Type or Source fails, an older one is warned of until `book defects classify` proposes them. The
 # default holds every dated row to them; `book upgrade` to 1.6 writes the upgrade's day into the project.
@@ -74,6 +77,11 @@ drive_connector = '(?i)^mcp__.*drive'
 drive_read_verbs = ["read", "search", "list", "get", "fetch", "download", "export", "find"]
 rclone_deleting = ["delete", "deletefile", "purge", "rmdir", "rmdirs", "cleanup", "dedupe", "sync", "bisync"]
 drive_reason = "A session never creates, moves or deletes on Google Drive; the FE guides reach it only through /book:publish-guides."
+# The closed history (Book D178): a search that would print `archive` into the session without naming it -
+# the Grep tool's content output, grep -r, rg, ag or ack from a folder above it - is refused ("refuse", saying
+# how to narrow it), allowed with a note ("warn"), or not judged ("off").
+archive = "docs/archive"
+archive_search = "refuse"
 
 # Generated documents: path = the command that writes them (a stack pack adds its own).
 [guard.generated]
@@ -101,6 +109,15 @@ capture_day = "friday"
 # `book requirements status`: the folder under requirements/ that holds each LINKS line's snapshots.
 [requirements.sources.folders]
 "FSD" = "fsd"
+
+# `book plan-check` (Book D180), run by ci-local.sh and `book pr open`: a branch that changes a `code_paths`
+# file (and not only `exempt_paths` ones) is tied to a plan in docs/plans/ - it changes one, names it in a
+# commit message or its own name, or carries a Jira key a plan lists. A branch named by `exempt_branches`
+# (a defect fix, a chore) needs none.
+[plans]
+code_paths = ["src/**"]
+exempt_paths = []
+exempt_branches = ["fix/*", "hotfix/*", "chore/*", "release/*", "revert/*"]
 
 # What ci-local.sh, check-rules.py (the `tests` enforcer) and the deploy gate run. An empty command is
 # reported N/A, never OK.
