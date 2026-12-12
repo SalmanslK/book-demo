@@ -45,7 +45,8 @@ def probe_output(**changes: str) -> str:
     sections = {
         "env": "env ok",
         "head": SHA_OLD,
-        "disk": "  58G\nImages 20GB reclaimable 4GB",
+        "disk": "  58G",
+        "docker-df": "Images 20GB reclaimable 4GB",
         "backups": "dev newest=dev-2026.dump age=fresh last-run=ok\nqa newest=qa-2026.dump age=fresh last-run=ok",
         "cron-log": "Kept 7 dumps",
         "nightly": f"dev PASS {SHA_NEW[:12]} {STAMP}",
@@ -126,6 +127,13 @@ class RunTests(unittest.TestCase):
         done = deploy.run([sys.executable, "-c", echo], stdin="set +e\necho ok\n", timeout=60)
         self.assertEqual(done.code, 0, done.out)
         self.assertEqual(done.out, repr(b"set +e\necho ok\n"))
+
+    def test_a_run_cut_off_by_its_limit_keeps_what_it_printed(self):
+        late = "import sys, time; print('== env', flush=True); print('== disk', flush=True); time.sleep(30)"
+        done = deploy.run([sys.executable, "-c", late], timeout=3)
+        self.assertEqual(done.code, 124)
+        self.assertIn("== disk", done.out)
+        self.assertTrue(done.out.endswith("did not finish within 3 s"), done.out)
 
     def test_output_comes_back_as_text_without_carriage_returns(self):
         done = deploy.run([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'a\\r\\nb\\r\\n')"], timeout=60)
@@ -209,6 +217,47 @@ class ProbeTests(unittest.TestCase):
     def test_a_probe_that_stopped_early_blocks(self):
         findings, _, _ = self.judge(probe_output().replace("== end\n", ""))
         self.assertEqual(self.levels(findings), ["BLOCK"])
+
+    def test_a_probe_cut_off_by_the_ssh_limit_names_its_step_and_the_setting(self):
+        out = "== env\nenv ok\n== head\n" + SHA_OLD + "\n== disk\n  58G\n== docker-df\nssh did not finish within 120 s"
+        findings, _, _ = self.judge(out)
+        self.assertEqual(self.levels(findings), ["BLOCK"])
+        self.assertIn("in its 'docker-df' step", findings[0][1])
+        self.assertIn("[deploy] ssh_seconds (now 120)", findings[0][1])
+
+    def test_docker_disk_use_that_times_out_only_warns(self):
+        # Book D172: on a slow disk `docker system df` outlasted the whole call; df already gives the free space.
+        findings, _, _ = self.judge(probe_output(**{"docker-df": "TIMED OUT after 30 s"}))
+        self.assertNotIn("BLOCK", self.levels(findings))
+        self.assertIn(("OK", "disk: 58 GB free"), findings)
+        warn = [text for level, text in findings if level == "WARN"]
+        self.assertEqual(len(warn), 1)
+        self.assertIn("`docker system df` timed out (after 30 s)", warn[0])
+
+    def test_docker_disk_use_joins_the_disk_line(self):
+        findings, _, _ = self.judge(probe_output())
+        self.assertIn(("OK", "disk: 58 GB free; Images 20GB reclaimable 4GB"), findings)
+
+    def test_a_box_without_timeout_warns_that_docker_disk_use_ran_unlimited(self):
+        findings, _, _ = self.judge(probe_output(**{"docker-df": "NO TIMEOUT: the box has no timeout command, so "
+                                                               "this ran without a limit\nImages 20GB reclaimable 4GB"}))
+        self.assertIn(("OK", "disk: 58 GB free; Images 20GB reclaimable 4GB"), findings)
+        self.assertEqual([text for level, text in findings if level == "WARN"],
+                         ["`docker system df` ran without its time limit: the box has no timeout command, so this "
+                          "ran without a limit"])
+
+    def test_the_probe_limits_docker_disk_use_by_its_setting(self):
+        script = deploy.probe_script(self.t)
+        self.assertIn('echo "== docker-df"', script)
+        self.assertIn("then timeout -k 5 30 docker system df", script)
+        t = deploy.target(dict(CONFIG, deploy=dict(CONFIG["deploy"], docker_df_seconds=45)), "DEV", "dev")
+        self.assertIn("then timeout -k 5 45 docker system df", deploy.probe_script(t))
+
+    def test_a_time_limit_must_be_whole_seconds_above_zero(self):
+        for value in (0, -5, "120", 1.5, True):
+            t = deploy.target(dict(CONFIG, deploy=dict(CONFIG["deploy"], ssh_seconds=value)), "DEV", "dev")
+            with self.subTest(value=value), self.assertRaises(deploy.DeployError):
+                deploy.ssh(t, "echo ok\n")
 
     def test_no_env_file_blocks(self):
         findings, _, _ = self.judge(probe_output(env="MISSING"))
@@ -315,12 +364,12 @@ class VerdictTests(unittest.TestCase):
 
 
 class FlowTests(Base):
-    def ok_box(self, **probe):
+    def ok_box(self, settings: deploy.Done | None = None, **probe):
         # The ssh rules come first: the probe itself runs `git rev-parse HEAD` on the server.
         return self.fake(
             (("ssh", "echo ok"), deploy.Done(0, "ok")),
             (("ssh", "== env"), deploy.Done(0, probe_output(**probe))),
-            (("ssh", "check-required-settings"), deploy.Done(0, "nothing to check")),
+            (("ssh", "check-required-settings"), settings or deploy.Done(0, "nothing to check")),
             (("git", "status"), deploy.Done(0, "")),
             (("git", "rev-parse", "--abbrev-ref"), deploy.Done(0, "dev")),
             (("git", "rev-parse", "HEAD"), deploy.Done(0, SHA_NEW)),
@@ -337,6 +386,33 @@ class FlowTests(Base):
         self.assertTrue(fake.ran("ssh", "-o", "BatchMode=yes"))
         self.assertIn("Pre-deploy:   run", text)
         self.assertIn("Post-deploy:  run", text)
+
+    def test_the_settings_check_names_what_stopped_it(self):
+        # Only the script's own exit 1 lists missing settings; a timeout or a box out of reach checked nothing (Book D177).
+        cases = [
+            (1, "  MISSING      Email__FrontendBaseUrl", "does not supply these settings", ()),
+            (1, "  PLACEHOLDER  Jwt__Key — passed, but still a REPLACE value", "does not supply these settings", ()),
+            (1, "error: pathspec 'dev' did not match any file(s) known to git", "did not run (exit 1)",
+             ("does not supply",)),
+            (1, "QA: docker compose config failed - nothing was checked.", "did not run (exit 1)", ("does not supply",)),
+            (124, "ssh did not finish within 120 s", "timed out — nothing was checked",
+             ("does not supply", "ssh_seconds (now 120)")),
+            (255, "ssh: connect to host box port 22: Connection timed out", "did not reach the box",
+             ("does not supply",)),
+            (128, "fatal: could not read from remote repository", "did not run (exit 128)", ("does not supply",)),
+        ]
+        for code, out, words, more in cases:
+            with self.subTest(code=code):
+                self.ok_box(settings=deploy.Done(code, out))
+                text, ok = deploy.command_check(self.root, CONFIG, args(env="qa"))
+                self.assertFalse(ok, text)
+                self.assertIn(words, text)
+                self.assertIn(out, text)
+                for extra in more:
+                    if extra == "does not supply":
+                        self.assertNotIn(extra, text)
+                    else:
+                        self.assertIn(extra, text)
 
     def test_the_target_block_shows_a_skipped_choice(self):
         self.ok_box()
@@ -406,7 +482,7 @@ class FlowTests(Base):
         for code, words in [(1, "a pull request"), (2, "nothing was checked")]:
             with self.subTest(code=code):
                 self.ok_box()
-                deploy.RUN.rules.insert(0, (("ssh", "check-required-settings"), deploy.Done(code, "Email__X")))
+                deploy.RUN.rules.insert(0, (("ssh", "check-required-settings"), deploy.Done(code, "  MISSING      Email__X — no Compose file passes it")))
                 text, ok = deploy.command_check(self.root, CONFIG, args())
                 self.assertFalse(ok)
                 self.assertIn(words, text)

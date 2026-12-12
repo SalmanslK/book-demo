@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -41,6 +42,7 @@ os.environ.update({"GIT_CONFIG_COUNT": "2",
                    "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false",
                    "GIT_CONFIG_KEY_1": "gc.auto", "GIT_CONFIG_VALUE_1": "0"})
 
+import book_config  # noqa: E402
 import factory  # noqa: E402
 import snapshots  # noqa: E402
 
@@ -186,6 +188,36 @@ class ImpactTests(unittest.TestCase):
 
     def test_an_unowned_integration_test_is_full(self):
         self.assertEqual(self.ci("tests/App.IntegrationTests/ForwardedHeadersTests.cs")["tier"], "full")
+
+    def test_a_smoke_test_alone_is_the_build_tier(self):
+        # Book D174: a smoke test no module owns ran the full tier, whose filter leaves it out anyway.
+        raw = dict(fixture_project.PROJECT, tier=dict(fixture_project.PROJECT["tier"], out_of_process=["**/Smoke/**"]))
+        result = factory.ci_tier(REAL_ROOT, factory.Config(raw), "HEAD",
+                                 ["tests/App.IntegrationTests/Smoke/AccountSmokeTests.cs"])
+        self.assertEqual((result["tier"], result["filter"]), ("build", ""))
+        self.assertIn("Smoke/AccountSmokeTests.cs", result["reason"])
+
+    def test_the_deploy_packs_default_reaches_a_projects_own_tier_table(self):
+        # The pack's [tier] default merges into the project's [tier] (high, medium, checks_only kept).
+        pack = tomllib.loads((REAL_ROOT / "devtools/factory/book-template/packs/deploy/devtools/factory/book-defaults/"
+                              "deploy.toml").read_text(encoding="utf-8"))
+        raw = book_config.merge(pack, fixture_project.PROJECT)
+        self.assertEqual(raw["tier"]["high"], fixture_project.PROJECT["tier"]["high"])
+        result = factory.ci_tier(REAL_ROOT, factory.Config(raw), "HEAD",
+                                 ["tests/App.IntegrationTests/Smoke/AccountSmokeTests.cs"])
+        self.assertEqual(result["tier"], "build")
+
+    def test_without_the_setting_an_unowned_smoke_test_stays_full(self):
+        self.assertEqual(self.ci("tests/App.IntegrationTests/Smoke/AccountSmokeTests.cs")["tier"], "full")
+
+    def test_a_smoke_test_with_an_unowned_integration_test_is_still_full(self):
+        raw = dict(fixture_project.PROJECT, tier=dict(fixture_project.PROJECT["tier"], out_of_process=["**/Smoke/**"]))
+        result = factory.ci_tier(REAL_ROOT, factory.Config(raw), "HEAD",
+                                 ["tests/App.IntegrationTests/Smoke/AccountSmokeTests.cs",
+                                  "tests/App.IntegrationTests/ForwardedHeadersTests.cs"])
+        self.assertEqual(result["tier"], "full")
+        self.assertIn("ForwardedHeadersTests.cs", result["reason"])
+        self.assertNotIn("Smoke", result["reason"])
 
     def test_full_runs_everything_but_smoke(self):
         result = self.ci("Directory.Packages.props", "docs/defects.md")
@@ -564,15 +596,18 @@ class RepositoryTests(unittest.TestCase):
                           encoding="utf-8")
 
     def pushed_branch(self, name: str = "chore/x", reviewed: bool = True, local_ci: bool = True,
-                      files: dict[str, str] | None = None, ai_line: bool = True) -> Path:
+                      files: dict[str, str] | None = None, ai_line: bool = True, plan: bool = True) -> Path:
         """A work branch, its commit on origin and, unless told otherwise, passed by /book:self-review and by
-        ci-local.sh; returns a body file. `files` are written into the same commit."""
+        ci-local.sh; returns a body file. `files` are written into the same commit, with a change to a plan
+        unless `plan` is false."""
         origin = Path(self.folder.name + "-origin")
         git(Path(self.folder.name).parent, "init", "-q", "--bare", str(origin))
         self.addCleanup(shutil.rmtree, origin, True)
         git(self.root, "remote", "add", "origin", str(origin))
         git(self.root, "checkout", "-q", "--no-track", "-b", name)
-        (self.root / "docs" / "plans" / "business-units.md").write_text("# Business units, changed\n", encoding="utf-8")
+        if plan:
+            (self.root / "docs" / "plans" / "business-units.md").write_text("# Business units, changed\n",
+                                                                            encoding="utf-8")
         for rel, text in (files or {}).items():
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.root / rel).write_text(text, encoding="utf-8")
@@ -971,6 +1006,131 @@ class RepositoryTests(unittest.TestCase):
         self.assertIn("not valid TOML", out)
         client.create_pull_request.assert_not_called()
 
+    def planned_branch(self, name: str, files: dict[str, str], message: str = "A change") -> tuple[int, str]:
+        """A branch from dev with `files` in one commit, then `book plan-check` on it (Book D180)."""
+        git(self.root, "checkout", "-q", "--no-track", "-b", name, "dev")
+        for rel, text in files.items():
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / rel).write_text(text, encoding="utf-8")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", message)
+        return self.factory("plan-check", "--base", "origin/dev")
+
+    def on_dev(self, message: str) -> None:
+        """Commits what is staged on dev and makes it origin/dev."""
+        git(self.root, "commit", "-qam", message)
+        git(self.root, "update-ref", "refs/remotes/origin/dev", "HEAD")
+
+    def test_plan_check_refuses_code_tied_to_no_plan(self):
+        code, out = self.planned_branch("feature/invoices", {"src/Invoices.cs": "class Invoices {}\n"})
+        self.assertEqual(code, 1, out)
+        self.assertIn("tied to no plan", out)
+        self.assertIn("src/Invoices.cs", out)
+
+    def test_plan_check_passes_a_branch_that_changes_its_plan(self):
+        code, out = self.planned_branch("feature/units", {"src/Units.cs": "class Units {}\n",
+                                                          "docs/plans/business-units.md": "# Business units, v2\n"})
+        self.assertEqual(code, 0, out)
+
+    def test_plan_check_passes_a_plan_named_in_a_commit_or_the_branch(self):
+        code, out = self.planned_branch("feature/units", {"src/Units.cs": "class Units {}\n"},
+                                        "Add units (docs/plans/business-units.md)")
+        self.assertEqual(code, 0, out)
+        code, out = self.planned_branch("feature/plans/business-units", {"src/Api.cs": "class Api {}\n"})
+        self.assertEqual(code, 0, out)
+
+    def test_plan_check_never_reads_a_longer_name_as_the_plan(self):
+        """plans/business-units-api and business-units.v2 name another plan, not business-units (Book D180)."""
+        for name, message in (("feature/plans/business-units-api", "A change"),
+                              ("feature/units-v2", "Per plans/business-units.v2")):
+            code, out = self.planned_branch(name, {"src/Api.cs": "class Api {}\n"}, message)
+            self.assertEqual(code, 1, f"{name}: {out}")
+
+    def test_plan_check_passes_a_jira_key_a_plan_lists_and_refuses_one_it_does_not(self):
+        (self.root / "docs" / "plans" / "business-units.md").write_text(
+            "# Business units\n\nUTF-8 and PRJ-7 in prose.\n\n| Task | Jira |\n|---|---|\n| Units API | PROJ-12 |\n"
+            "| Other | PRJ-7 |\n", encoding="utf-8")
+        self.on_dev("Plan lists PROJ-12")
+        code, out = self.planned_branch("feature/PROJ-12-units", {"src/Units.cs": "class Units {}\n"})
+        self.assertEqual(code, 0, out)
+        code, out = self.planned_branch("feature/proj-12-lower", {"src/Units.cs": "class Units {}\n"})
+        self.assertEqual(code, 0, out)
+        code, out = self.planned_branch("feature/units-api", {"src/Units.cs": "class Units {}\n"}, "PROJ-12 Units API")
+        self.assertEqual(code, 0, out)
+        for name, message in (("feature/PROJ-123-other", "A change"), ("feature/encoding", "Read as UTF-8"),
+                              ("feature/PRJ-7-other-project", "A change")):
+            code, out = self.planned_branch(name, {"src/Other.cs": "class Other {}\n"}, message)
+            self.assertEqual(code, 1, f"{name}: {out}")
+
+    def test_plan_check_never_counts_a_deleted_plan_or_the_template(self):
+        (self.root / "docs" / "plans" / "_template.md").write_text("# Template\n", encoding="utf-8")
+        git(self.root, "add", "-A")
+        self.on_dev("Template")
+        git(self.root, "checkout", "-q", "--no-track", "-b", "feature/drop", "dev")
+        git(self.root, "rm", "-q", "docs/plans/business-units.md")
+        (self.root / "src").mkdir()
+        (self.root / "src" / "X.cs").write_text("x\n", encoding="utf-8")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "Drop the plan")
+        self.assertEqual(self.factory("plan-check", "--base", "origin/dev")[0], 1)
+        code, out = self.planned_branch("feature/template", {"src/Y.cs": "y\n", "docs/plans/_template.md": "# T2\n"})
+        self.assertEqual(code, 1, out)
+
+    def test_plan_check_passes_a_promotion_and_reads_the_pipelines_branch(self):
+        """qa into uat carries features checked on their way into dev; a PR build names its branch in
+        BITBUCKET_BRANCH (Book D180)."""
+        self.planned_branch("qa", {"src/Fix.cs": "x\n"}, "Merged in fix/D12-x (pull request #3)")
+        git(self.root, "update-ref", "refs/remotes/origin/uat", "dev")
+        self.assertEqual(self.factory("plan-check", "--base", "origin/uat")[0], 0)
+        git(self.root, "checkout", "-q", "-b", "local-name")
+        with mock.patch.dict(os.environ, {"BITBUCKET_BRANCH": "fix/D12-x"}):
+            self.assertEqual(self.factory("plan-check", "--base", "origin/dev")[0], 0)
+        with mock.patch.dict(os.environ, {"BITBUCKET_BRANCH": "feature/x"}):
+            self.assertEqual(self.factory("plan-check", "--base", "origin/dev")[0], 1)
+
+    def test_plan_check_cannot_judge_a_detached_head_or_a_missing_base_or_a_bad_setting(self):
+        self.planned_branch("feature/x", {"src/X.cs": "x\n"})
+        git(self.root, "checkout", "-q", "--detach")
+        code, out = self.factory("plan-check", "--base", "origin/dev")
+        self.assertEqual(code, 1, out)
+        self.assertIn("detached HEAD", out)
+        git(self.root, "checkout", "-q", "feature/x")
+        code, out = self.factory("plan-check", "--base", "origin/nowhere")
+        self.assertEqual(code, 1, out)
+        self.assertIn("Could not check the plan", out)
+        config = self.root / factory.CONFIG_RELATIVE
+        config.write_text(config.read_text(encoding="utf-8") + '\n[plans]\ncode_paths = "src/**"\n', encoding="utf-8")
+        code, out = self.factory("plan-check", "--base", "origin/dev")
+        self.assertEqual(code, 1, out)
+        self.assertIn("not a list of strings", out)
+
+    def test_plan_check_exempts_fix_and_chore_branches_and_a_change_with_no_code(self):
+        for name in ("fix/D12-null", "chore/tidy"):
+            code, out = self.planned_branch(name, {f"src/{name.replace('/', '-')}.cs": "class X {}\n"})
+            self.assertEqual(code, 0, f"{name}: {out}")
+        code, out = self.planned_branch("feature/readme", {"README.md": "# Read me\n"})
+        self.assertEqual(code, 0, out)
+
+    def test_plan_check_reads_the_projects_plans_settings(self):
+        config = self.root / factory.CONFIG_RELATIVE
+        config.write_text(config.read_text(encoding="utf-8") + '\n[plans]\ncode_paths = ["app/**"]\n'
+                          'exempt_paths = ["app/generated/**"]\nexempt_branches = []\n', encoding="utf-8")
+        self.on_dev("Plans settings")
+        code, out = self.planned_branch("feature/gen", {"app/generated/Api.cs": "x\n", "src/Old.cs": "x\n"})
+        self.assertEqual(code, 0, out)
+        code, out = self.planned_branch("fix/D1-x", {"app/Thing.cs": "x\n"})
+        self.assertEqual(code, 1, out)
+
+    def test_pr_open_refuses_code_tied_to_no_plan(self):
+        body = self.pushed_branch(name="feature/invoices", files={"src/Invoices.cs": "class Invoices {}\n"},
+                                  plan=False)
+        client = self.bitbucket()
+        with mock.patch.object(factory, "bitbucket_client", return_value=client):
+            code, out = self.factory("pr", "open", "--title", "Add invoices", "--body-file", str(body))
+        self.assertEqual(code, 1, out)
+        self.assertIn("tied to no plan", out)
+        client.create_pull_request.assert_not_called()
+
     def test_pr_open_refuses_a_description_without_the_ai_files_line_when_ai_files_changed(self):
         body = self.pushed_branch(files={"CLAUDE.md": "# Rules, changed\n"}, ai_line=False)
         client = self.bitbucket()
@@ -991,6 +1151,11 @@ class RepositoryTests(unittest.TestCase):
         code, out = self.factory("ai-files", "--list")
         self.assertEqual(code, 0, out)
         self.assertIn("AI files: 1 changed (CLAUDE.md)", out)
+        # A promotion names its destination, which already holds the change (Book D176).
+        git(self.root, "update-ref", "refs/remotes/origin/uat", "HEAD")
+        code, out = self.factory("ai-files", "--list", "--base", "origin/uat")
+        self.assertEqual(code, 0, out)
+        self.assertIn("AI files: none changed", out)
         git(self.root, "update-ref", "-d", "refs/remotes/origin/dev")
         code, out = self.factory("ai-files", "--list")
         self.assertEqual(code, 1, "no merge base: the list is unknown, never 'none'")
