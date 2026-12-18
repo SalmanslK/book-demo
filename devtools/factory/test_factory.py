@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import sys
 import tempfile
 import textwrap
@@ -405,7 +406,12 @@ class ConfigValueTests(unittest.TestCase):
         # stops on anything else, so a broken config never reads as an empty command.
         self.assertEqual(self.run_config("fe_guides.no_such_key")[0], 3)
         self.assertEqual(self.run_config("fe_guides")[0], 1)
-        self.assertEqual(self.run_config("protected_branches")[0], 1)
+
+    def test_a_list_of_plain_values_prints_one_per_line_and_a_table_is_refused(self):
+        # Book D198: `checks.ci_files` errored without --json.
+        code, out, _ = self.run_config("protected_branches")
+        self.assertEqual((code, out.split()), (0, list(CONFIG.raw["protected_branches"])))
+        self.assertEqual(self.run_config("fe_guides")[0], 1)
 
     def test_json_prints_a_list_or_a_table(self):
         code, out, _ = self.run_config("protected_branches", None, "--json")
@@ -512,8 +518,20 @@ class SettingsCheckTests(unittest.TestCase):
             self.assertEqual(factory.settings_location(raw), "the file APP_LOCAL_SETTINGS names")
 
 
+def run_git(args, **kwargs):
+    """`git` as the tests run it. On Windows with many tests at once a git process sometimes fails to start (an
+    OSError, not a git error); it passes on a rerun, so start it again, a few times (Book D193)."""
+    for attempt in range(4):
+        try:
+            return subprocess.run(["git", *args], **kwargs)
+        except OSError:
+            if attempt == 3:
+                raise
+            time.sleep(0.25 * (attempt + 1))
+
+
 def git(root: Path, *args: str) -> str:
-    done = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True)
+    done = run_git(args, cwd=root, capture_output=True, text=True, check=True)
     return done.stdout.strip()
 
 
@@ -563,7 +581,9 @@ class RepositoryTests(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory()
         self.root = Path(self.folder.name)
         shutil.copytree(self.template.name, self.root, dirs_exist_ok=True)
-        env = {key: value for key, value in os.environ.items() if key not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
+        # Nor a CI runner's own variables: they name its repository, branch and token, not this throwaway one's.
+        env = {key: value for key, value in os.environ.items()
+               if key not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT") and not key.startswith(("GITHUB_", "BITBUCKET_"))}
         env["FACTORY_ROOT"] = str(self.root)
         self.env = mock.patch.dict(os.environ, env, clear=True)
         self.env.start()
@@ -736,7 +756,7 @@ class RepositoryTests(unittest.TestCase):
         git(self.root, "checkout", "-q", "--no-track", "-b", "chore/x")
         git(self.root, "mv", ".claude/settings.json", "docs/settings.json")
         git(self.root, "commit", "-qm", "Move the settings out of the way")
-        with mock.patch.dict(os.environ, {"BITBUCKET_PR_ID": ""}):
+        with mock.patch.dict(os.environ, {"BITBUCKET_PR_ID": "", "GITHUB_REF": "", "GITHUB_BASE_REF": ""}):
             code, out = self.factory("ai-files")
         self.assertEqual(code, 1, out)
         self.assertIn(".claude/settings.json", out)
@@ -764,7 +784,25 @@ class RepositoryTests(unittest.TestCase):
         git(self.root, "checkout", "-q", "--no-track", "-b", "chore/x")
         config.write_text(whole, encoding="utf-8")
         git(self.root, "commit", "-qam", "Bring the owners")
-        with mock.patch.dict(os.environ, {"BITBUCKET_PR_ID": ""}):
+        with mock.patch.dict(os.environ, {"BITBUCKET_PR_ID": "", "GITHUB_REF": "", "GITHUB_BASE_REF": ""}):
+            code, out = self.factory("ai-files")
+        self.assertEqual(code, 1, out)
+        self.assertIn("has no [ai_files] yet", out)
+
+    def test_a_destination_that_has_the_section_but_names_nobody_does_not_lock_out_the_pr_that_adds_owners(self):
+        # Book D183: `[ai_files]` with `owners = []` on the destination read as "decided", so the first PR that
+        # added owners (or `solo = true`) could never pass.
+        config = self.root / "devtools" / "factory" / "factory.toml"
+        whole = config.read_text(encoding="utf-8")
+        edit_ai_files(self.root, lambda section: re.sub(r"owners = \[.*?\n\]", "owners = []", section, count=1,
+                                                        flags=re.S))
+        self.assertNotEqual(config.read_text(encoding="utf-8"), whole, "the fixture's owners list was not found")
+        git(self.root, "commit", "-qam", "Section present, nobody named")
+        git(self.root, "update-ref", "refs/remotes/origin/dev", "HEAD")
+        git(self.root, "checkout", "-q", "--no-track", "-b", "chore/y")
+        config.write_text(whole, encoding="utf-8")
+        git(self.root, "commit", "-qam", "Bring the owners")
+        with mock.patch.dict(os.environ, {"BITBUCKET_PR_ID": "", "GITHUB_REF": "", "GITHUB_BASE_REF": ""}):
             code, out = self.factory("ai-files")
         self.assertEqual(code, 1, out)
         self.assertIn("has no [ai_files] yet", out)
@@ -787,7 +825,7 @@ class RepositoryTests(unittest.TestCase):
         (self.root / "CLAUDE.md").write_text("# Rules\n", encoding="utf-8")
         git(self.root, "add", "-A")
         git(self.root, "commit", "-qm", "Change a rule")
-        with mock.patch.dict(os.environ, {"BITBUCKET_PR_ID": ""}):
+        with mock.patch.dict(os.environ, {"BITBUCKET_PR_ID": "", "GITHUB_REF": "", "GITHUB_BASE_REF": ""}):
             code, out = self.factory("ai-files")
         self.assertEqual(code, 1, out)
         self.assertIn("must approve", out)
@@ -868,6 +906,34 @@ class RepositoryTests(unittest.TestCase):
         (self.root / "devtools" / "checks" / "api_contracts_postman.py").write_text("JOURNEY = []\n", encoding="utf-8")
         git(self.root, "add", "-A")
         self.assertEqual(self.factory("ai-files", "--staged"), (0, ""))
+
+    def test_a_solo_project_is_told_nothing_about_a_second_reviewer(self):
+        # `[ai_files] solo = true`, as the destination branch holds it: one person has nobody else to approve.
+        edit_ai_files(self.root, lambda section: section.replace("owners = [", "solo = true\nowners = [", 1))
+        self.stage_guard_change_by_script()
+        self.assertEqual(factory.load_config(self.root).raw["ai_files"]["solo"], True)
+        self.assertEqual(self.factory("ai-files", "--staged"), (0, ""))
+
+    def test_the_pre_commit_note_honours_a_solo_the_destination_does_not_have_yet(self):
+        # Book D192: the first PR that sets `solo` is not merged, so origin/dev lacks it; the note kept warning.
+        git(self.root, "update-ref", "refs/remotes/origin/dev", "HEAD")
+        edit_ai_files(self.root, lambda section: section.replace("owners = [", "solo = true\nowners = [", 1))
+        self.stage_guard_change_by_script()
+        self.assertEqual(self.factory("ai-files", "--staged"), (0, ""))
+
+    def test_a_solo_project_passes_the_pull_request_check_and_the_open_note_is_silent(self):
+        edit_ai_files(self.root, lambda section: section.replace("owners = [", "solo = true\nowners = [", 1))
+        self.stage_guard_change_by_script()
+        git(self.root, "commit", "-qm", "Loosen the guard")
+        code, out = self.factory("ai-files", "7")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Solo project", out)
+        config = factory.load_config(self.root)
+        self.assertEqual(factory.ai_files_warning(self.root, config, "dev", "acc-nobody"), "")
+
+    def test_without_solo_the_default_is_off(self):
+        defaults = tomllib.loads((Path(factory.__file__).parent / "book-defaults.toml").read_text(encoding="utf-8"))
+        self.assertIs(defaults["ai_files"]["solo"], False)
 
     def test_staged_names_ai_files_that_are_not_the_guards_without_the_guard_line(self):
         (self.root / "CLAUDE.md").write_text("# Rules\n", encoding="utf-8")
@@ -972,7 +1038,7 @@ class RepositoryTests(unittest.TestCase):
         self.assertIn("PR #77", out)
         self.assertIn("WARN  2 file(s) in this PR steer the AI (.claude/skills/x/SKILL.md, CLAUDE.md)", out)
         self.assertIn("an owner must make or approve this PR", out)
-        self.assertIn("while CI is suspended, the person merging holds it", out)
+        self.assertIn("while CI is not live, the person merging holds it", out)
         self.assertNotIn("acc-me", out, "the account is compared, never printed")
         self.assertNotIn("example.invalid", out)
         _, text, _, _ = client.create_pull_request.call_args.args
@@ -1087,6 +1153,17 @@ class RepositoryTests(unittest.TestCase):
             self.assertEqual(self.factory("plan-check", "--base", "origin/dev")[0], 0)
         with mock.patch.dict(os.environ, {"BITBUCKET_BRANCH": "feature/x"}):
             self.assertEqual(self.factory("plan-check", "--base", "origin/dev")[0], 1)
+
+    def test_plan_check_reads_githubs_head_ref_for_a_pull_request_checked_out_detached(self):
+        # Book D213: GitHub checks a pull request out as a detached merge commit; its branch is GITHUB_HEAD_REF.
+        self.planned_branch("feature/x", {"src/X.cs": "x\n"})
+        git(self.root, "checkout", "-q", "--detach")
+        with mock.patch.dict(os.environ, {"BITBUCKET_BRANCH": "", "GITHUB_HEAD_REF": "fix/D12-x"}):
+            self.assertEqual(self.factory("plan-check", "--base", "origin/dev")[0], 0)
+        with mock.patch.dict(os.environ, {"BITBUCKET_BRANCH": "", "GITHUB_HEAD_REF": ""}):
+            code, out = self.factory("plan-check", "--base", "origin/dev")
+        self.assertEqual(code, 1, out)
+        self.assertIn("GITHUB_HEAD_REF", out)
 
     def test_plan_check_cannot_judge_a_detached_head_or_a_missing_base_or_a_bad_setting(self):
         self.planned_branch("feature/x", {"src/X.cs": "x\n"})
@@ -1546,7 +1623,7 @@ class RepositoryTests(unittest.TestCase):
     def test_pr_comments_with_an_id_says_whether_that_comment_is_resolved(self):
         self.pushed_branch()
         client = self.bitbucket()
-        client.get.side_effect = [{"id": 1, "resolution": {"type": "comment_resolution"}}, {"id": 2}]
+        client.comment.side_effect = [{"id": 1, "resolution": {"type": "comment_resolution"}}, {"id": 2}]
         client.comments.return_value = []
         with mock.patch.object(factory, "bitbucket_client", return_value=client):
             _, resolved = self.factory("pr", "comments", "--number", "7", "--comment-id", "1")
@@ -1557,7 +1634,7 @@ class RepositoryTests(unittest.TestCase):
     def test_pr_comments_with_an_id_prints_the_thread_its_text_and_its_replies(self):
         self.pushed_branch()
         client = self.bitbucket()
-        client.get.return_value = {
+        client.comment.return_value = {
             "id": 1, "inline": {"path": "src/A.cs", "to": 12}, "user": {"display_name": "Reviewer"},
             "content": {"raw": "Rename this.\nIt says what it is not."}}
         client.comments.return_value = [
@@ -1716,10 +1793,15 @@ class RepositoryTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"BITBUCKET_PR_ID": "34"}):
                 self.assertEqual(self.factory("pr-check")[0], 0)
             self.assertEqual(client.pull_request.call_args.args, (34,))
-            with mock.patch.dict(os.environ, {"BITBUCKET_PR_ID": ""}):
+            with mock.patch.dict(os.environ, {"BITBUCKET_PR_ID": "", "GITHUB_REF": "refs/pull/56/merge"}):
+                self.assertEqual(self.factory("pr-check")[0], 0)  # a GitHub Actions pull_request run (Book D187)
+            self.assertEqual(client.pull_request.call_args.args, (56,))
+            with mock.patch.dict(os.environ, {"BITBUCKET_PR_ID": "", "GITHUB_REF": "", "GITHUB_BASE_REF": ""}):
                 code, out = self.factory("pr-check")
         self.assertEqual(code, 1)
         self.assertIn("Name the PR", out)
+        self.assertIn("pr-check <number>", out)
+        self.assertNotIn("--number", out)
         client.pull_request.return_value["description"] = "## Summary\nx\n"
         with mock.patch.object(factory, "bitbucket_client", return_value=client):
             code, out = self.factory("pr-check", "12")
@@ -1750,6 +1832,23 @@ class RepositoryTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("git"), "needs git")
+class RunnerVariablesTests(unittest.TestCase):
+    def test_a_runners_own_variables_do_not_choose_a_throwaway_repositorys_host(self):
+        # Book D218: GitHub Actions sets GITHUB_REPOSITORY, so every throwaway repository read as a GitHub one there.
+        RepositoryTests.setUpClass()
+        self.addCleanup(RepositoryTests.tearDownClass)
+        for runner in ({"GITHUB_REPOSITORY": "example/none", "GITHUB_TOKEN": "not-a-token"},
+                       {"BITBUCKET_REPO_FULL_NAME": "example/none"}):
+            with self.subTest(runner), mock.patch.dict(os.environ, runner):
+                case = RepositoryTests("factory")
+                case.setUp()
+                try:
+                    self.assertEqual([key for key in runner if key in os.environ], [])
+                    self.assertFalse(factory.uses_github(case.root))
+                finally:
+                    case.tearDown()
+
+
 class SyncPlanTests(unittest.TestCase):
     """
     `book sync-plan`, /book:sync-sources's Phase 0: the SHAs pinned, the last-sync line read from
