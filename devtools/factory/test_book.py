@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import sys
 import tempfile
 import tomllib
@@ -51,7 +52,7 @@ Two more load when you work in their folder:
 | Questions | `docs/open-questions.md` |
 | Defects | `docs/defects.md` |
 | Plans | its plan in `docs/plans/` |
-| Release notes | `docs/release-notes/qa-build-<n>.md` |
+| Release notes | `docs/release-notes/<env>-build-<n>.md` |
 
 ## Git
 """
@@ -235,8 +236,20 @@ class FakeRunner:
         return 0, ""
 
 
+def run_git(args, **kwargs):
+    """`git` as the tests run it. On Windows with many tests at once a git process sometimes fails to start (an
+    OSError, not a git error); it passes on a rerun, so start it again, a few times (Book D193)."""
+    for attempt in range(4):
+        try:
+            return subprocess.run(["git", *args], **kwargs)
+        except OSError:
+            if attempt == 3:
+                raise
+            time.sleep(0.25 * (attempt + 1))
+
+
 def git(root: Path, *args: str) -> None:
-    subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+    run_git(args, cwd=root, check=True, capture_output=True)
 
 
 class BookCase(unittest.TestCase):
@@ -336,7 +349,7 @@ class EachCheck(BookCase):
         files = {"devtools/checks/x.py": b"x = 1\n"}
         self.write("devtools/checks/x.py", "x = 1\n")
         (self.root / book_config.LOCK).write_text(book_config.lock_text(files), encoding="utf-8")
-        version = {"book": {"book_version": "1.7.24"}}
+        version = {"book": {"book_version": "1.7.34"}}
 
         def statuses(extra: dict | None = None) -> list[str]:
             ctx = self.ctx()
@@ -425,6 +438,35 @@ class EachCheck(BookCase):
         self.assertFails(book.n10_ledgers)
         self.write("docs/defects.md", DEFECTS.replace("Class: api-contract · found 2026-11-16", "see PR"))
         self.assertFails(book.n10_ledgers)
+
+    def test_n10_reads_the_state_line_the_ledger_writes(self):
+        # The ledger writes **State:** (docs.md, Questions); N10 once read **Status:** and so never saw one.
+        state = "**State:** OPEN · NOT POSTED · **Posted:** — · **Answered:** — · **In FSD text:** not yet · **Thread resolved:** no"
+        with_state = QUESTIONS.replace("**Status:** OPEN", state)
+        self.write("docs/open-questions.md", with_state)
+        self.assertPasses(book.n10_ledgers)
+        self.write("docs/open-questions.md", with_state.replace("**Recommendation:** yes.", ""))
+        self.assertFails(book.n10_ledgers)
+        self.assertIn("open question without", book.n10_ledgers(self.ctx())[0].detail)
+        self.write("docs/open-questions.md", with_state.replace("OPEN · NOT POSTED", "WAITING"))
+        self.assertFails(book.n10_ledgers)
+        self.write("docs/open-questions.md", with_state.replace("OPEN · NOT POSTED", "RESOLVED").replace("**Recommendation:** yes.", ""))
+        self.assertPasses(book.n10_ledgers)
+
+    def test_the_factory_toml_skeleton_leaves_no_marker_to_fill_in_its_own_comment(self):
+        # N20 read the header comment's literal marker as a slot still to give, so it never cleared.
+        skeleton = (book.TEMPLATE_DIR / "skeletons/factory.toml.tmpl").read_text(encoding="utf-8")
+        header = skeleton.split("book_version", 1)[0]
+        self.assertFalse(book.FILL.search(header), header)
+
+    def test_n10_takes_the_row_closing_the_last_defect_leaves(self):
+        # Book D219: close_defect.py keeps the Open table a table with a *None open* row; N10 read it as a defect.
+        for head in ("| Id | Sev | Status | Type | Source | Defect | Where | Note |",
+                     "| Id | Sev | Status | Defect | Where | Note |"):
+            width = head.count("|") - 1
+            empty = "| " + " | ".join(["*None open*"] + [""] * (width - 1)) + " |"
+            self.write("docs/defects.md", f"# Defects\n\n## Open\n\n{head}\n|{'---|' * width}\n{empty}\n\n## Fixed\n")
+            self.assertPasses(book.n10_ledgers)
 
     def test_n10_takes_a_classified_defect_row_in_the_1_6_shape(self):
         # The 1.6 Open table: Type and Source columns, and the Note says only when the row was found.
@@ -995,6 +1037,22 @@ class Init(unittest.TestCase):
         params.write_text(f'[book]\n{answers}owners = [{{ name = "A", account_id = "acc-1" }}]\n', encoding="utf-8")
         self.assertEqual(book.load_params(params)["owners"], [{"name": "A", "account_id": "acc-1"}])
 
+    def test_a_book_names_one_git_host_pack_and_knows_github(self):
+        params = self.base / "book.toml"
+
+        def write(packs):
+            lines = "".join(f"{k} = {json.dumps(v)}\n" for k, v in dict(PARAMS, packs=packs).items())
+            params.write_text("[book]\n" + lines, encoding="utf-8")
+
+        for packs, message in ((["bitbucket", "github"], "one Git host"), (["gitlab"], "are not in this template")):
+            with self.subTest(packs):
+                write(packs)
+                with self.assertRaises(book.BookError) as raised:
+                    book.load_params(params)
+                self.assertIn(message, str(raised.exception))
+        write(["github"])
+        self.assertEqual(book.load_params(params)["packs"], ["github"])
+
     def test_lists_and_booleans_are_typed(self):
         # A string protected_branches was joined character by character; the string "false" made CI live.
         params = self.base / "book.toml"
@@ -1160,6 +1218,317 @@ class BrownfieldSettings(unittest.TestCase):
         self.assertIn("PostToolUse", merged["hooks"])
         self.assertEqual(merged["permissions"], {"allow": ["Read"]})
         self.assertTrue(merged["enabledPlugins"]["book@book-plugins"])
+
+
+class ExistingGitignore(unittest.TestCase):
+    """An existing `.gitignore` keeps its lines and gains the Book's rules, once (Book v1.8 task 7)."""
+
+    RULES = "# The Book's block (book init). Add the stack's own ignores below it.\n\n.factory/\n__pycache__/\n.env*\n!.env.example\n"
+
+    def merge(self, text: str) -> tuple[str, book.Line]:
+        folder = Path(tempfile.mkdtemp(prefix="book-ignore-"))
+        self.addCleanup(lambda: shutil.rmtree(folder, ignore_errors=True))
+        path = folder / ".gitignore"
+        path.write_bytes(text.encode("utf-8"))
+        line = book.merge_gitignore(path, self.RULES)
+        return path.read_bytes().decode("utf-8"), line
+
+    def test_the_projects_lines_stay_first_and_the_books_block_follows(self):
+        merged, line = self.merge("node_modules/\ndist/\n")
+        self.assertTrue(merged.startswith("node_modules/\ndist/\n"))
+        self.assertEqual(line.status, book.UPDATED)
+        for rule in (".factory/", "__pycache__/", ".env*", "!.env.example"):
+            self.assertIn(rule, merged)
+        self.assertEqual(merged.count(book.GITIGNORE_BEGIN), 1)
+        self.assertEqual(merged.count(book.GITIGNORE_END), 1)
+        self.assertNotIn("The Book's block (book init)", merged, "the skeleton's own heading line is not copied")
+
+    def test_it_is_added_once(self):
+        merged, _ = self.merge("dist/\n")
+        folder = Path(tempfile.mkdtemp(prefix="book-ignore-"))
+        self.addCleanup(lambda: shutil.rmtree(folder, ignore_errors=True))
+        path = folder / ".gitignore"
+        path.write_bytes(merged.encode("utf-8"))
+        line = book.merge_gitignore(path, self.RULES)
+        self.assertEqual(line.status, book.KEPT)
+        self.assertEqual(path.read_bytes().decode("utf-8"), merged)
+
+    def test_a_file_with_no_final_newline_or_crlf_endings_is_kept_as_it_is(self):
+        merged, _ = self.merge("dist/")
+        self.assertTrue(merged.startswith("dist/\n"))
+        crlf, _ = self.merge("dist/\r\nbuild/\r\n")
+        self.assertTrue(crlf.startswith("dist/\r\nbuild/\r\n"))
+        self.assertNotIn("\n\n\n", crlf.replace("\r\n", "\n"))
+        self.assertTrue(all(line.endswith("\r") for line in crlf.split("\n")[:-1]), "one line ending throughout")
+
+    def test_init_adds_the_rules_to_a_project_that_has_a_gitignore_and_stages_it(self):
+        root = HERE.parents[1]
+        with tempfile.TemporaryDirectory(prefix="book-ignore-init-") as folder:
+            target = Path(folder)
+            git(target, "init", "-q")
+            (target / ".gitignore").write_text("*.log\n", encoding="utf-8")
+            text, _ = book.init(target, dict(PARAMS), MANIFEST, root, book.real_runner)
+            ignore = (target / ".gitignore").read_text(encoding="utf-8")
+            self.assertTrue(ignore.startswith("*.log\n"))
+            self.assertIn("__pycache__/", ignore)
+            self.assertIn("UPDATED  .gitignore", text)
+            staged = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=target, capture_output=True,
+                                    text=True).stdout.split()
+            self.assertIn(".gitignore", staged)
+            done = subprocess.run(["git", "check-ignore", "-q", "--no-index", "devtools/factory/__pycache__/x.pyc"],
+                                  cwd=target)
+            self.assertEqual(done.returncode, 0, "a Python cache is ignored, so it never reaches a commit")
+
+
+class HookBits(unittest.TestCase):
+    """With `core.fileMode=false` (Windows) git records a new file as 100644: every hook must still end up 100755."""
+
+    def modes(self, target: Path) -> dict[str, str]:
+        out = subprocess.run(["git", "ls-files", "-s", "--", ".githooks"], cwd=target, capture_output=True,
+                             text=True).stdout
+        return {line.split("\t", 1)[1]: line.split()[0] for line in out.splitlines()}
+
+    def test_the_hooks_init_writes_are_executable_where_the_file_mode_is_ignored(self):
+        root = HERE.parents[1]
+        with tempfile.TemporaryDirectory(prefix="book-hooks-") as folder:
+            target = Path(folder)
+            git(target, "init", "-q")
+            git(target, "config", "core.fileMode", "false")
+            book.init(target, dict(PARAMS), MANIFEST, root, book.real_runner)
+            modes = self.modes(target)
+            self.assertEqual(sorted(modes), [".githooks/commit-msg", ".githooks/pre-commit"])
+            self.assertEqual(set(modes.values()), {"100755"}, modes)
+
+    def test_a_hook_the_project_already_committed_is_made_executable_too(self):
+        root = HERE.parents[1]
+        with tempfile.TemporaryDirectory(prefix="book-hooks-") as folder:
+            target = Path(folder)
+            git(target, "init", "-q")
+            git(target, "config", "core.fileMode", "false")
+            (target / ".githooks").mkdir()
+            (target / ".githooks/pre-push").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            git(target, "add", ".githooks/pre-push")
+            self.assertEqual(self.modes(target), {".githooks/pre-push": "100644"})
+            book.init(target, dict(PARAMS), MANIFEST, root, book.real_runner)
+            self.assertEqual(self.modes(target)[".githooks/pre-push"], "100755")
+
+
+class NeutralTemplates(unittest.TestCase):
+    """A project with no FSD, no BA and no .NET gets none of their placeholder text (Book issues 9, 18)."""
+
+    def test_architecture_is_dotnets_only_with_the_dotnet_pack(self):
+        text = (book.TEMPLATE_DIR / "skeletons/architecture.md.tmpl").read_text(encoding="utf-8")
+        none = book.fill_skeleton(text, dict(PARAMS, stack="none"))
+        for dotnet_only in ("CQRS", "LINQ", "Auditing", "Database"):
+            self.assertNotIn(dotnet_only, none)
+        self.assertIn("## Known trade-offs", none)
+        dotnet = book.fill_skeleton(text, dict(PARAMS, stack="dotnet"))
+        for heading in ("## 6. Database", "## 7. CQRS and the dispatcher", "### LINQ method syntax and correlated subqueries"):
+            self.assertIn(heading, dotnet)
+
+    def test_docs_rules_name_no_ba_or_google_docs_when_there_is_no_fsd(self):
+        text = (book.TEMPLATE_DIR / "skeletons/docs-CLAUDE.md.tmpl").read_text(encoding="utf-8")
+        none = book.fill_skeleton(text, dict(PARAMS, fsd_link="none"))
+        self.assertIn("There is no FSD", none)
+        for client_only in ("BA answers", "Google documents", "QA artifacts are not requirements"):
+            self.assertNotIn(client_only, none)
+        client = book.fill_skeleton(text, dict(PARAMS, fsd_link="https://docs.example/fsd"))
+        self.assertIn("The FSD wins every conflict", client)
+        self.assertIn("QA artifacts are not requirements", client)
+
+
+class NoFsdIndex(unittest.TestCase):
+    """With `fsd_link = "none"` the index lists no client source to fill (Book issues 15-17)."""
+
+    def test_the_index_has_no_placeholder_links_without_an_fsd(self):
+        text = (book.TEMPLATE_DIR / "skeletons/requirements-index.txt.tmpl").read_text(encoding="utf-8")
+        none = book.fill_skeleton(text, dict(PARAMS, fsd_link="none"))
+        self.assertNotIn("<link>", none)
+        self.assertIn(book.NO_FSD, none)
+        client = book.fill_skeleton(text, dict(PARAMS, fsd_link="https://docs.example/fsd"))
+        for source in ("Permissions matrix", "QA artifacts folder", "Release plan sheet"):
+            self.assertIn(source, client)
+
+
+class ArchiveFiles(unittest.TestCase):
+    """Only the closed-defects archive starts with the heading for closed defects (Book v1.8)."""
+
+    def test_the_shared_archive_skeleton_has_no_fixed_heading(self):
+        shared = (book.TEMPLATE_DIR / "skeletons/archive.md.tmpl").read_text(encoding="utf-8")
+        self.assertNotIn("## Fixed", shared)
+        self.assertIn("Nothing here is a current rule", shared)
+
+    def test_the_defects_archive_keeps_it(self):
+        skeletons = book.skeleton_map(book.load_manifest(), [])
+        self.assertEqual(skeletons["docs/archive/defects-closed.md"], "archive-defects.md.tmpl")
+        self.assertIn("## Fixed", (book.TEMPLATE_DIR / "skeletons/archive-defects.md.tmpl").read_text(encoding="utf-8"))
+        others = [rel for rel, name in skeletons.items()
+                  if rel.startswith("docs/archive/") and rel != "docs/archive/defects-closed.md"]
+        self.assertTrue(others)
+        self.assertTrue(all(skeletons[rel] == "archive.md.tmpl" for rel in others))
+
+
+class AiGuideTable(unittest.TestCase):
+    def test_no_skill_is_listed_twice_in_the_which_docs_skill_table(self):
+        # Book D202: the table named /book:release-notes twice.
+        for rel in ("AI-DEVELOPMENT-GUIDE.md", "devtools/factory/book-template/skeletons/AI-DEVELOPMENT-GUIDE.md.tmpl"):
+            text = (HERE.parents[1] / rel).read_text(encoding="utf-8")
+            table = text.split("### Which docs skill", 1)[1].split("###", 1)[0]
+            rows = [line.split("|")[1].strip() for line in table.splitlines() if line.startswith("| `/book:")]
+            self.assertEqual(sorted(set(r for r in rows if rows.count(r) > 1)), [], rel)
+
+
+class CiWording(unittest.TestCase):
+    def test_no_rule_or_message_calls_ci_suspended(self):
+        root = HERE.parents[1]
+        for rel in (".claude/book/rules.md", "devtools/factory/factory.py") + (
+                ("devtools/README.md",) if is_template_source() else ()):
+            self.assertNotIn("suspended", (root / rel).read_text(encoding="utf-8").lower(), rel)
+
+    def test_the_tooling_readme_says_how_to_turn_ci_on(self):
+        text = (HERE.parents[1] / "devtools/README.md").read_text(encoding="utf-8")
+        self.assertIn("### Turning CI on", text)
+        for step in ('add `"github"` to `[book] packs`', "[local_ci] required = false", "[checks] ci_files"):
+            self.assertIn(step, text)
+
+
+class NoFsdProject(unittest.TestCase):
+    """A project with no FSD has no QA team's suite and no FE guides column to keep (Book issues 21, 22)."""
+
+    def test_the_fe_guide_column_is_optional_without_the_fe_guides_pack(self):
+        required, optional = book.phase_columns({"book": {"stack": "none", "packs": []}})
+        self.assertNotIn("FE guide", required)
+        self.assertIn("FE guide", optional)
+        required, _ = book.phase_columns({"book": {"stack": "none", "packs": ["fe-guides"]}})
+        self.assertIn("FE guide", required)
+        required, _ = book.phase_columns({"book": {"stack": "none", "packs": [], "optional_phase_columns": []}})
+        self.assertIn("FE guide", required, "a project that sets it itself is believed")
+
+    def test_init_writes_no_qa_suite_without_an_fsd_and_says_why(self):
+        root = HERE.parents[1]
+        for fsd_link, written in (("none", False), ("https://docs.example/fsd", True)):
+            with self.subTest(fsd_link), tempfile.TemporaryDirectory(prefix="book-nofsd-") as folder:
+                target = Path(folder)
+                git(target, "init", "-q")
+                text, _ = book.init(target, dict(PARAMS, fsd_link=fsd_link), MANIFEST, root, book.real_runner)
+                self.assertEqual((target / "docs/qa-artifact-test-suite.md").is_file(), written)
+                self.assertEqual("no QA team's suite" in text, not written)
+                config = (target / "devtools/factory/factory.toml").read_text(encoding="utf-8")
+                self.assertEqual('skip_skeletons = ["docs/qa-artifact-test-suite.md"]' in config, not written)
+                verify = subprocess.run([sys.executable, str(target / "devtools/book.py"), "verify", "--no-self-tests"],
+                                        cwd=target, capture_output=True, text=True, encoding="utf-8").stdout
+                self.assertNotIn("qa-artifact-test-suite", verify.replace("owner", ""), verify)
+
+
+class NeutralDocuments(unittest.TestCase):
+    """What a project with no FSD, no packs and stack `none` is not handed to fill (Book issues 12, 13, 19, 20)."""
+
+    def skeleton(self, name: str, **over) -> str:
+        text = (book.TEMPLATE_DIR / "skeletons" / name).read_text(encoding="utf-8")
+        return book.fill_skeleton(text, dict(PARAMS, **over))
+
+    def test_the_ai_guide_lists_only_the_skills_the_project_can_use(self):
+        none = self.skeleton("AI-DEVELOPMENT-GUIDE.md.tmpl", fsd_link="none", packs=[])
+        for gone in ("check-sources", "fact-check", "check-permissions", "check-guides", "publish-guides", "deploy"):
+            self.assertNotIn(f"\n| `/book:{gone}`", none)
+        for kept in ("check-docs", "release-notes", "plan", "raise", "upgrade"):
+            self.assertIn(f"\n| `/book:{kept}`", none)
+        full = self.skeleton("AI-DEVELOPMENT-GUIDE.md.tmpl", fsd_link="https://docs.example/fsd",
+                             packs=["fe-guides", "deploy"])
+        for present in ("check-sources", "fact-check", "check-guides", "deploy"):
+            self.assertIn(f"\n| `/book:{present}`", full)
+
+    def test_the_questions_ledger_and_project_state_have_no_fsd_to_cite_without_one(self):
+        questions = self.skeleton("open-questions.md.tmpl", fsd_link="none")
+        self.assertIn("The owner's written answer against any other document", questions)
+        self.assertNotIn("The BA has answered", questions)
+        project = self.skeleton("project.md.tmpl", fsd_link="none")
+        self.assertNotIn("first snapshot filed as V1", project)
+        self.assertIn("none: the owner's written answers", project)
+        self.assertIn("The FSD against any other document", self.skeleton("open-questions.md.tmpl", fsd_link="https://x"))
+
+    def test_the_tests_rules_have_a_none_yet_answer_for_stack_none(self):
+        none = self.skeleton("tests-CLAUDE.md.tmpl", stack="none")
+        self.assertIn("No test counts queries yet", none)
+        self.assertNotIn("how a test counts queries", none)
+
+
+class CodeFolders(unittest.TestCase):
+    """The code folders are an answer at init, `src` unless said (Book v1.8 task 10)."""
+
+    def write(self, folder: Path, **over) -> Path:
+        values = dict(PARAMS, **over)
+        path = folder / "book.toml"
+        path.write_text("[book]\n" + "".join(f"{k} = {json.dumps(v)}\n" for k, v in values.items()), encoding="utf-8")
+        return path
+
+    def test_no_answer_means_src_and_adds_nothing_to_factory_toml(self):
+        with tempfile.TemporaryDirectory() as folder:
+            params = book.load_params(self.write(Path(folder)))
+        self.assertEqual(params["code_dirs"], ["src"])
+        self.assertEqual(book.layout_settings(params), "")
+
+    def test_other_folders_become_the_plan_and_impact_settings(self):
+        text = book.layout_settings({"code_dirs": ["app", "lib/core/"]})
+        self.assertIn('code_paths = ["app/**", "lib/core/**"]', text)
+        self.assertIn('source_roots = ["app/", "lib/core/"]', text)
+
+    def test_a_folder_that_cannot_be_one_is_refused(self):
+        for bad in ("/etc", "../up", "a b", "", "src/**"):
+            with self.subTest(bad), tempfile.TemporaryDirectory() as folder:
+                with self.assertRaises(book.BookError):
+                    book.load_params(self.write(Path(folder), code_dirs=[bad]))
+        with tempfile.TemporaryDirectory() as folder, self.assertRaises(book.BookError):
+            book.load_params(self.write(Path(folder), code_dirs="src"))
+
+    def test_init_writes_settings_the_checks_then_read(self):
+        root = HERE.parents[1]
+        with tempfile.TemporaryDirectory(prefix="book-dirs-") as folder:
+            target = Path(folder)
+            git(target, "init", "-q")
+            book.init(target, dict(PARAMS, code_dirs=["backend"]), MANIFEST, root, book.real_runner)
+            merged = book_config.load(target)
+            self.assertEqual(merged["plans"]["code_paths"], ["backend/**"])
+            self.assertEqual(merged["impact"]["source_roots"], ["backend/"])
+
+
+class GuardPathsFollowTheStack(unittest.TestCase):
+    """A migrations glob in a Python or Kotlin project protects nothing, silently (Book issue 10)."""
+
+    TEXT = "[guard]\n{{guard_paths}}\n"
+
+    def test_only_the_dotnet_pack_names_migrations(self):
+        none = book.fill_skeleton(self.TEXT, dict(PARAMS, stack="none"))
+        self.assertNotIn("Migrations", none)
+        self.assertNotIn("applied =", none)
+        dotnet = book.fill_skeleton(self.TEXT, dict(PARAMS, stack="dotnet"))
+        self.assertIn('applied = ["src/Acme.Persistence/Migrations/*.cs"]', dotnet)
+        self.assertIn("ModelSnapshot.cs", dotnet)
+
+
+class NoTracker(unittest.TestCase):
+    """`jira_site = "none"`: the Jira section is the answer, not a slot, a key or a sentence about one."""
+
+    SECTION = "## Jira\n\n{{jira_section}}\n"
+
+    def test_a_project_with_no_tracker_gets_a_section_that_says_so(self):
+        text = book.fill_skeleton(self.SECTION, dict(PARAMS, jira_site="none"))
+        self.assertIn("No tracker", text)
+        self.assertNotIn("FILL", text)
+        self.assertNotIn("``", text)
+        self.assertNotIn("Jira-tracked", text)
+
+    def test_a_project_with_jira_names_its_key_and_keeps_the_slot_for_a_missing_one(self):
+        text = book.fill_skeleton(self.SECTION, dict(PARAMS, jira_site="acme.atlassian.net", jira_key="ACME"))
+        self.assertIn("`fix/ACME-310-short-slug`", text)
+        self.assertIn("FILL", text)
+        blank = book.fill_skeleton(self.SECTION, dict(PARAMS, jira_site="", jira_key=""))
+        self.assertIn("FILL: Jira project key", blank)
+
+    def test_the_real_skeleton_uses_it(self):
+        skeleton = (book.TEMPLATE_DIR / "skeletons/CLAUDE.md.tmpl").read_text(encoding="utf-8")
+        self.assertIn("{{jira_section}}", skeleton)
+        self.assertNotIn("Jira-tracked work carries", skeleton)
 
 
 class NoFsdYet(BookCase):
@@ -1800,6 +2169,71 @@ class Upgrade(unittest.TestCase):
         for rel in ("docs/project.md", "requirements/read-me.txt", "devtools/factory/factory.toml"):
             self.assertNotIn(rel, report)
 
+    def test_apply_writes_text_files_with_lf_though_the_template_checkout_holds_crlf(self):
+        # Book D197: a Windows clone of the template has CRLF; upgrade --apply wrote it as it found it, and git warned.
+        (self.template / "devtools/checks/tool.py").write_bytes(b"print('Widget tool, v3')\r\nprint('two')\r\n")
+        self.release("1.2.0", {})
+        (self.template / "devtools/checks/tool.py").write_bytes(b"print('Widget tool, v3')\r\nprint('two')\r\n")
+        self.upgrade(apply=True)
+        written = (self.target / "devtools/checks/tool.py").read_bytes()
+        self.assertEqual(written, b"print('Acme tool, v3')\nprint('two')\n")
+
+    def test_a_comment_saying_whoami_is_bitbucket_only_is_named_and_empty_owners_on_github(self):
+        # Book D199: QuietTV's factory.toml said so; 1.7.25 made it untrue and nothing flagged it.
+        folder = self.base / "stale"
+        (folder / "devtools/factory").mkdir(parents=True)
+        (folder / book.CONFIG_RELATIVE).write_text(
+            "[ai_files]\n# `book pr whoami` does not work on GitHub, only Bitbucket.\nowners = []\n", encoding="utf-8")
+        config = {"book": {"packs": ["github"]}, "ai_files": {"owners": []}}
+        notes = "\n".join(book.stale_advice_notes(folder, config))
+        self.assertIn("is for Bitbucket only", notes)  # the factory.toml comment
+        self.assertIn("owners is empty on a GitHub Book", notes)
+        self.assertEqual(book.stale_advice_notes(folder, {"book": {"packs": ["github"]},
+                                                          "ai_files": {"solo": True}})[1:], [])
+        # Book D212: the project's own guide and README are read too, not only factory.toml.
+        (folder / "devtools").mkdir(exist_ok=True)
+        (folder / "AI-DEVELOPMENT-GUIDE.md").write_text(
+            "| `/book:peer-review` | reviews a PR, posts with `book pr` (Bitbucket only) |\n", encoding="utf-8")
+        (folder / "devtools/README.md").write_text(
+            "| `pr open` / `pr-check` / `pr whoami` | The Git host (Bitbucket or GitHub): open a PR |\n", encoding="utf-8")
+        notes = "\n".join(book.stale_advice_notes(folder, {"book": {"packs": []}, "ai_files": {"solo": True}}))
+        self.assertIn("AI-DEVELOPMENT-GUIDE.md line 1", notes)
+        self.assertNotIn("devtools/README.md", notes, "a line that names GitHub is current")
+
+    def test_the_default_diffs_file_is_in_a_worktrees_git_directory_not_the_temporary_folder(self):
+        # Book D200: a worktree's .git is a file, so the 1.7.28 default fell back to the temporary folder.
+        git(self.target, "add", "-A")
+        git(self.target, "commit", "-q", "-m", "Keep the project's edits")
+        worktree = self.base / "wt"
+        git(self.target, "worktree", "add", "-q", "--detach", str(worktree))
+        text, ok = book.upgrade(worktree, book.load_target_config(worktree), self.manifest(), self.template,
+                                False, book.real_runner, None)
+        self.assertTrue(ok)
+        shown = text.splitlines()[0].split("; the BEHIND and NEW diffs are written to ", 1)[1]
+        self.assertIn(".git", Path(shown).parts, shown)  # the git directory, not the temporary-folder default
+        self.assertTrue(shown.endswith("book-upgrade-1.1.0.diff"), shown)
+        self.assertTrue((worktree / shown).is_file() or Path(shown).is_file(), shown)
+
+    def test_guard_paths_for_folders_the_project_does_not_have_are_named(self):
+        # Book D214: a non-.NET project kept the migration paths its first install wrote.
+        folder = self.base / "guards"
+        (folder / "src").mkdir(parents=True)
+        config = {"guard": {"applied": ["src/App.Persistence/Migrations/*.cs"],
+                            "never_by_hand": ["src/App.Persistence/Migrations/*ModelSnapshot.cs", "src/*.cs"]}}
+        notes = "\n".join(book.stale_guard_path_notes(folder, config))
+        self.assertIn("2 path(s)", notes)
+        self.assertIn("Migrations/*.cs", notes)
+        (folder / "src/App.Persistence/Migrations").mkdir(parents=True)
+        self.assertEqual(book.stale_guard_path_notes(folder, config), [], "the folder exists: nothing to name")
+
+    def test_merge_gitignore_takes_a_path_given_as_a_string(self):
+        # Book D195: run by hand with a str it crashed on `.read_bytes`.
+        ignore = self.base / "ignore-me"
+        ignore.write_text("bin/\n", encoding="utf-8", newline="\n")
+        line = book.merge_gitignore(str(ignore), "# The Book's block\n__pycache__/\n")
+        self.assertEqual(line.status, book.UPDATED)
+        self.assertIn("__pycache__/", ignore.read_text(encoding="utf-8"))
+
     def test_the_default_diffs_file_is_one_per_checkout_and_the_header_names_it(self):
         # Book D87: two checkouts with the same folder name once wrote the same file in the temporary folder.
         text, ok = book.upgrade(self.target, book.load_target_config(self.target), self.manifest(), self.template,
@@ -1807,11 +2241,26 @@ class Upgrade(unittest.TestCase):
         self.assertTrue(ok)
         head = text.splitlines()[0]
         self.assertIn("report only, nothing written in the project", head)
-        where = Path(head.split("; the BEHIND and NEW diffs are written to ", 1)[1])
-        self.addCleanup(where.unlink, missing_ok=True)
-        self.assertTrue(where.is_file())
-        unique = hashlib.sha256(str(self.target.resolve()).encode("utf-8")).hexdigest()[:8]
-        self.assertEqual(where.name, f"book-upgrade-{self.target.name}-{unique}-1.1.0.diff")
+        # Book D194: inside the checkout's .git, named from the project's root: no temporary folder, no home path.
+        shown = head.split("; the BEHIND and NEW diffs are written to ", 1)[1]
+        self.assertEqual(shown, ".git/book-upgrade-1.1.0.diff")
+        self.assertTrue((self.target / shown).is_file())
+        self.assertNotIn(str(Path.home()), text)
+        # Asked for elsewhere, it goes there.
+        elsewhere = self.base / "mine.diff"
+        book.upgrade(self.target, book.load_target_config(self.target), self.manifest(), self.template,
+                     False, book.real_runner, elsewhere)
+        self.assertTrue(elsewhere.is_file())
+
+    def test_the_diffs_file_is_named_when_the_target_is_spelled_another_way(self):
+        # Book D215: a target that resolves to another spelling (an 8.3 short name such as SALMAN~1 on Windows,
+        # a symlink, a "..") made the report fail with "is not in the subpath" instead of naming the diff file.
+        spelled = self.base / "target" / ".." / "target"
+        text, ok = book.upgrade(spelled, book.load_target_config(spelled), self.manifest(), self.template,
+                                False, book.real_runner, None)
+        self.assertTrue(ok)
+        shown = text.splitlines()[0].split("; the BEHIND and NEW diffs are written to ", 1)[1]
+        self.assertEqual(shown, ".git/book-upgrade-1.1.0.diff")
 
     def test_an_unchanged_template_copy_file_the_template_dropped_is_removed_by_apply(self):
         # Book D79: nothing reads the project's copy of the template, so an unchanged dropped file is no decision.
@@ -1827,6 +2276,29 @@ class Upgrade(unittest.TestCase):
         staged = subprocess.run(["git", "diff", "--cached", "--name-status"], cwd=self.target, capture_output=True,
                                 text=True).stdout
         self.assertIn(f"D\t{rel}", staged)
+
+    def test_apply_merges_the_ignore_rules_and_creates_the_folders_a_release_adds(self):
+        # Book D188, Book D189: only init did either, so a project upgraded to 1.7.x lacked the block and docs/release-notes/.
+        self.release("1.2.0", {"devtools/factory/book-template/skeletons/gitignore.tmpl":
+                               "# The Book's block\n__pycache__/\n.env*\n"})
+        manifest_path = self.template / "devtools/factory/book-template/manifest.toml"
+        text = manifest_path.read_text(encoding="utf-8")
+        text = text.replace('version = "1.2.0"\n', 'version = "1.2.0"\nfolders = ["docs/release-notes/"]\n', 1)
+        manifest_path.write_text(text + '".gitignore" = "gitignore.tmpl"\n', encoding="utf-8", newline="\n")
+        self.write(self.target, ".gitignore", "bin/\n")
+        git(self.target, "add", "-A")
+        git(self.target, "commit", "-q", "-m", "The project's own ignore file")
+        self.upgrade(apply=True)
+        ignore = self.read(".gitignore")
+        self.assertTrue(ignore.startswith("bin/\n"), "the project's own lines stay first")
+        self.assertIn(book.GITIGNORE_BEGIN, ignore)
+        self.assertIn("__pycache__/", ignore)
+        self.assertTrue((self.target / "docs/release-notes/.gitkeep").is_file())
+        staged = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=self.target, capture_output=True,
+                                text=True).stdout.split()
+        self.assertIn("docs/release-notes/.gitkeep", staged)
+        self.upgrade(apply=True)
+        self.assertEqual(self.read(".gitignore").count(book.GITIGNORE_BEGIN), 1, "a second apply adds no second block")
 
     def test_apply_updates_only_what_the_project_did_not_change_and_bumps_the_version(self):
         config_before = self.read("devtools/factory/factory.toml")
@@ -2283,7 +2755,9 @@ class TheRealTemplate(unittest.TestCase):
 
     def test_every_pipeline_script_item_is_one_string(self):
         # Book D99: an unquoted item holding a colon and a space is a one-key mapping, not a command.
-        pipelines = [p for p in (HERE / "book-template").rglob("*") if p.suffix in (".yml", ".yaml")]
+        # A GitHub workflow has `run:` steps, not a Pipelines `script:`: the github pack's file is read by its own test.
+        pipelines = [p for p in (HERE / "book-template").rglob("*") if p.suffix in (".yml", ".yaml")
+                     and ".github" not in p.parts]
         self.assertTrue(pipelines)
         for path in pipelines:
             text = path.read_text(encoding="utf-8")
@@ -2353,6 +2827,41 @@ class TheRealTemplate(unittest.TestCase):
                                       capture_output=True, text=True, encoding="utf-8", errors="replace")
                 links = [l for l in (done.stdout + done.stderr).splitlines() if "does not exist" in l]
                 self.assertEqual(links, [])
+
+    def test_the_github_pack_installs_a_workflow_that_runs_the_books_checks(self):
+        root = HERE.parents[1]
+        with tempfile.TemporaryDirectory(prefix="book-github-") as folder:
+            target = Path(folder)
+            git(target, "init", "-q")
+            text, _ = book.init(target, dict(PARAMS, packs=["github"]), MANIFEST, root, book.real_runner)
+            self.assertNotIn("MISSING", text)
+            workflow = (target / ".github/workflows/book.yml").read_text(encoding="utf-8")
+            self.assertFalse((target / "bitbucket-pipelines.yml").exists())
+            for command in ("check-book.py", "check-rules.py --check", "gen-task-rollup.py --check",
+                            "check-private-data.py --tracked", "check-protected-paths.py", "check-commit-msg.py",
+                            "plan-check", "book.py pr-check"):
+                self.assertIn(command, workflow, command)
+            self.assertIn('book.py ai-files "${{ github.event.pull_request.number }}"', workflow)  # a positional, never --number (Book D184)
+            self.assertNotIn("--number", workflow)
+            # A manual run has no pull request, so no base_ref: the destination is one variable with a fallback (Book D186).
+            self.assertEqual(workflow.count("github.base_ref"), 1)
+            # The owner step fails until an owner approves, and a failed step stops the rest: it is the last (Book D191).
+            names = [line for line in workflow.splitlines() if line.startswith("      - name:")]
+            self.assertIn("Files that steer the AI", names[-1])
+            self.assertIn("github.event.repository.default_branch", workflow)
+            # The branch rules need a token that can change them: a person runs that read-back, not CI.
+            self.assertNotIn("book.py protection", workflow)
+            self.assertEqual(book_config.load(target)["checks"]["ci_files"], [".github/workflows/book.yml"])
+
+    def test_release_notes_belong_to_every_book(self):
+        root = HERE.parents[1]
+        with tempfile.TemporaryDirectory(prefix="book-notes-") as folder:
+            target = Path(folder)
+            git(target, "init", "-q")
+            book.init(target, dict(PARAMS, stack="none", packs=[]), MANIFEST, root, book.real_runner)
+            self.assertTrue((target / "docs/release-notes/.gitkeep").is_file(), "the folder is core, not the fe-guides pack's")
+            rules = (target / ".claude/book/rules.md").read_text(encoding="utf-8")
+            self.assertIn("`docs/release-notes/`", rules)
 
     def test_init_installs_each_stack_and_pack_from_the_real_template(self):
         root = HERE.parents[1]
@@ -2527,6 +3036,10 @@ if not is_template_source():
     # These two install from this repository as the source; only the boilerplate's own files can be.
     del TheRealTemplate.test_every_path_the_manifest_names_exists
     del TheRealTemplate.test_init_installs_each_stack_and_pack_from_the_real_template
+    del TheRealTemplate.test_the_github_pack_installs_a_workflow_that_runs_the_books_checks
+    del TheRealTemplate.test_release_notes_belong_to_every_book
+    # A project's devtools/README.md is its own, filled from the skeleton and never refreshed by an upgrade (Book D190).
+    del CiWording.test_the_tooling_readme_says_how_to_turn_ci_on
     # A project's devtools/README.md is its own, filled from the skeleton.
     del TheRealTemplate.test_the_devtools_readme_skeleton_keeps_step_with_the_live_copy
     # About the template's own copy list: a project's book-template is a copy it never installs from (Book D145).

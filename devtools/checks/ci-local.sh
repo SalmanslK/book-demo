@@ -36,6 +36,20 @@ work="$(git rev-parse --git-path ci-local)"
 marker="$(git rev-parse --git-path factory-local-ci)"
 counts="$marker.summary"
 summary="$work/summary.txt"
+# One run at a time per checkout: a second one cannot move the first's folder (a bare "Permission denied" on Windows).
+# Say which run holds it (Book D210). The pid file is removed when this run ends, however it ends.
+lock="$work.pid"
+if [ -f "$lock" ]; then
+    other="$(cat "$lock" 2>/dev/null || true)"
+    if [ -n "$other" ] && kill -0 "$other" 2>/dev/null; then
+        echo "Another ci-local.sh run (process $other) is using $work."
+        echo "Wait for it, or stop it (kill $other) and run this again. Nothing was changed."
+        exit 2
+    fi
+fi
+echo "$$" > "$lock"
+trap 'rm -f "$lock"' EXIT
+trap 'exit 130' INT TERM
 rm -rf "$work.previous"
 if [ -d "$work" ]; then mv "$work" "$work.previous"; fi
 mkdir -p "$work"
@@ -197,6 +211,9 @@ fi
 if [ -f devtools/checks/check-dotnet.py ]; then
     $py devtools/checks/check-dotnet.py || fail "check-dotnet.py"
 fi
+if [ -f devtools/checks/check-workflow.py ]; then
+    $py devtools/checks/check-workflow.py || fail "check-workflow.py"
+fi
 if [ -f devtools/checks/check-pipeline.py ]; then
     $py devtools/checks/check-pipeline.py || fail "check-pipeline.py"
 fi
@@ -211,12 +228,29 @@ echo "$ai_line" >> "$summary"
 
 # The Book's own self-tests: devtools/checks/run-self-tests.py over each [commands] self_tests folder,
 # side by side. run-self-tests.py checks the count against discovery and fails on "Ran 0 tests" or a skip.
-if [ -z "$carried" ] || printf '%s\n' "$delta" | grep -qE '^(devtools|\.githooks)/'; then
+# They test the Book's own tooling, so a branch that leaves devtools/ and .githooks/ alone has nothing for them to
+# find: they run when the branch changes either, or on --full, and the summary says when they did not.
+tooling_changed=""
+if [ -n "$full" ] || [ -z "$carried" ]; then
+    fork="$(git merge-base "$base" HEAD 2>/dev/null)" || fork=""
+    if [ -n "$full" ] || [ -z "$fork" ]; then
+        tooling_changed=yes   # no merge base to compare with: run them rather than guess
+    elif { git -c core.quotePath=false diff --name-only "$fork"; git -c core.quotePath=false ls-files --others --exclude-standard; } \
+            | grep -qE '^(devtools|\.githooks)/'; then
+        tooling_changed=yes
+    fi
+fi
+if [ -z "$carried" ] && [ -z "$tooling_changed" ]; then
+    echo "Self-tests: not run - the branch changes nothing under devtools/ or .githooks/ (--full runs them)" >> "$summary"
+fi
+if { [ -z "$carried" ] && [ -n "$tooling_changed" ]; } || printf '%s\n' "$delta" | grep -qE '^(devtools|\.githooks)/'; then
     step "Self-tests"
     folders="$($py devtools/book.py config --json commands.self_tests \
         | $py -c 'import json, sys; print("\n".join(json.load(sys.stdin)))' | tr -d '\r')" \
         || fail "book config --json commands.self_tests - the folders whose self-tests run"
     [ -n "$folders" ] || fail "[commands] self_tests names no folder: the self-tests would not run"
+    # Every folder runs, a failure in one included: stopping at the first hides whether the others pass (Book D185).
+    failed_folders=""
     for folder in $folders; do
         name="$(printf '%s' "$folder" | tr '/' '-')"
         if $py devtools/checks/run-self-tests.py "$folder" > "$work/self-tests-$name.txt" 2>&1; then
@@ -224,9 +258,10 @@ if [ -z "$carried" ] || printf '%s\n' "$delta" | grep -qE '^(devtools|\.githooks
             echo "Self-tests $folder: $(grep -E '^Ran [0-9]+' "$work/self-tests-$name.txt" | tail -n 1)" >> "$summary"
         else
             cat "$work/self-tests-$name.txt"
-            fail "self-tests in $folder"
+            failed_folders="$failed_folders $folder"
         fi
     done
+    [ -z "$failed_folders" ] || fail "self-tests in${failed_folders} (every folder ran)"
 fi
 
 # The stack's commands. Empty = N/A (the stack has none), said so in the summary, never "passed".

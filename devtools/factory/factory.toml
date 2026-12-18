@@ -9,7 +9,7 @@
 
 # The Book template version this repository's template-owned files came from. `book upgrade`
 # compares against it and bumps it; never edit it by hand.
-book_version = "1.7.24"
+book_version = "1.7.34"
 base_ref = "origin/dev"
 protected_branches = ["dev", "main"]
 # Each person's private settings file — outside every repository, never read by a session.
@@ -28,8 +28,7 @@ stack = "pytest"
 packs = []
 
 [guard]
-applied = ["src/Library.Persistence/Migrations/*.cs"]
-never_by_hand = ["src/Library.Persistence/Migrations/*ModelSnapshot.cs"]
+# applied / never_by_hand: files that are never changed once on the base branch (a stack's migrations, say).
 
 # The dotnet pack's API contracts generator (gen-api-contracts.py) reads the project's own conventions
 # here; every key is optional and none is set by default. Uncomment what the project uses:
@@ -50,6 +49,8 @@ fsd_link_label = "FSD"
 
 [ai_files]
 # One { name, account_id } per owner — each owner runs `book pr whoami` and gives their id.
+# `account_id` is what CI and the pull request check trust. `name` is only the owner's own `git config user.name`
+# (any case): the pre-commit note compares the two to say "an owner" or "not an owner", and decides nothing.
 owners = [{ name = "Salman Khan", account_id = "SalmanslK" }]
 
 [protection]
