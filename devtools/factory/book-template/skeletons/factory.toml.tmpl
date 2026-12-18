@@ -4,7 +4,7 @@
 # the checks, the hooks, the local CI, the plugin's skills) merges this file over them: a table merges per
 # key, a list set here replaces the default (`[extend.<table>] <key> = [...]` adds to it instead), and a
 # [[code_rules]] entry changes the rule with its id. `python devtools/book.py config <key>` prints the merged
-# value. A person confirms every change to this file. Written by `book init`; every <!-- FILL --> is an answer
+# value. A person confirms every change to this file. Written by `book init`; every FILL marker is an answer
 # still to give.
 
 # The Book template version this repository's template-owned files came from. `book upgrade`
@@ -26,10 +26,11 @@ env_prefix = "{{env_prefix}}"
 # The stack and packs `book init` installed: verify, upgrade, the pack checks and the defaults layers read them.
 stack = "{{stack}}"
 packs = [{{packs}}]
+# Documents the Book would write and this project keeps none of (`book verify` does not require them).
+skip_skeletons = {{skip_skeletons}}
 
 [guard]
-applied = ["src/{{name}}.Persistence/Migrations/*.cs"]
-never_by_hand = ["src/{{name}}.Persistence/Migrations/*ModelSnapshot.cs"]
+{{guard_paths}}
 
 # The dotnet pack's API contracts generator (gen-api-contracts.py) reads the project's own conventions
 # here; every key is optional and none is set by default. Uncomment what the project uses:
@@ -63,6 +64,8 @@ drive_folder_id = "{{fe_drive_folder_id}}"
 
 [ai_files]
 # One { name, account_id } per owner — each owner runs `book pr whoami` and gives their id.
+# `account_id` is what CI and the pull request check trust. `name` is only the owner's own `git config user.name`
+# (any case): the pre-commit note compares the two to say "an owner" or "not an owner", and decides nothing.
 owners = [
 {{owners_toml}}
 ]
@@ -76,3 +79,4 @@ branches = [{{protected_branches}}]
 
 [local_ci]
 required = {{local_ci_required}}
+{{layout_settings}}
