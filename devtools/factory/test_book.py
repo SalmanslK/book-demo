@@ -146,7 +146,7 @@ email-templates/
 PINNED = {"book-plugins": {"source": {"source": "github", "repo": "owner/book-plugin",
                                           "ref": "v" + book.load_manifest()["plugin_pin"]},
                            "autoUpdate": False}}
-SETTINGS = {"attribution": {"commit": "", "pr": ""}, "extraKnownMarketplaces": PINNED,
+SETTINGS = {"extraKnownMarketplaces": PINNED,
             "enabledPlugins": {"book@book-plugins": True}, "hooks":{"PreToolUse": [{"matcher": MATCHER, "hooks": [
     {"type": "command", "timeout": 30, "command":
      "for py in python3; do exec \"$py\" devtools/factory/hooks/guard.py; done; echo '{\"permissionDecision\":\"deny\"}'"}]}]}}
@@ -302,10 +302,10 @@ class EachCheck(BookCase):
         broken["hooks"]["PreToolUse"][0]["matcher"] = "Edit|Write|Bash"
         self.write(".claude/settings.json", json.dumps(broken))
         self.assertFails(book.n2_settings)
-        broken = json.loads(json.dumps(SETTINGS))
-        broken["attribution"]["commit"] = "Generated with a tool"
-        self.write(".claude/settings.json", json.dumps(broken))
-        self.assertFails(book.n2_settings)
+        # A person's, or the project's, own attribution setting is no business of the Book's.
+        own = dict(json.loads(json.dumps(SETTINGS)), attribution={"commit": "", "pr": ""})
+        self.write(".claude/settings.json", json.dumps(own))
+        self.assertPasses(book.n2_settings)
 
     def test_n2_names_each_way_the_hook_can_fail_open(self):
         # Each is a settings.json whose guard would not run, or would allow when Python is missing.
@@ -349,7 +349,7 @@ class EachCheck(BookCase):
         files = {"devtools/checks/x.py": b"x = 1\n"}
         self.write("devtools/checks/x.py", "x = 1\n")
         (self.root / book_config.LOCK).write_text(book_config.lock_text(files), encoding="utf-8")
-        version = {"book": {"book_version": "1.7.34"}}
+        version = {"book": {"book_version": "1.7.39"}}
 
         def statuses(extra: dict | None = None) -> list[str]:
             ctx = self.ctx()
@@ -366,6 +366,18 @@ class EachCheck(BookCase):
         (self.root / book_config.LOCK).unlink()
         self.assertEqual(statuses(), [book.WRONG], "a lock the Book had and lost")
         self.assertEqual(statuses({"book": {"book_version": "1.5.1"}}), [book.NA], "a Book before 1.6")
+
+    def test_n22_says_why_there_is_no_lock(self):
+        def detail(version: str, name: str = "Acme") -> str:
+            ctx = self.ctx()
+            ctx.config = {**ctx.config, "book": {"book_version": version, "name": name}}
+            [line] = book.n22_book_files(ctx)
+            self.assertEqual(line.status, book.NA)
+            return line.detail
+        self.assertIn("a Book before 1.6", detail("1.5.1"))
+        self.assertIn("none tracked yet", detail("1.7.38"), "an installed Book carries the template folder too")
+        source = self.ctx().manifest["source"]["name"]
+        self.assertIn("the template repository", detail("1.7.38", source), "the boilerplate itself is not an old Book")
 
     def test_n3_guard_mode(self):
         self.assertPasses(book.n3_guard_mode)
