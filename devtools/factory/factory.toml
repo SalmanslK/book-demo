@@ -48,6 +48,8 @@ packs = []
 fsd_link_label = "FSD"
 
 [ai_files]
+# One maintainer: nobody else can approve, so no second reviewer is asked for (.claude/book/rules.md, Git).
+solo = true
 # One { name, account_id } per owner — each owner runs `book pr whoami` and gives their id.
 # `account_id` is what CI and the pull request check trust. `name` is only the owner's own `git config user.name`
 # (any case): the pre-commit note compares the two to say "an owner" or "not an owner", and decides nothing.
